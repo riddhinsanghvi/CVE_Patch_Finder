@@ -19,7 +19,6 @@ def build(run_id, created, findings, advisories, projects, unread=(), errors=(),
     for f in findings:
         row, advisory = f.to_dict(), text.get(f.advisory_id)
         row["title"] = advisory.title if advisory else f.advisory_id
-        row["source"] = advisory.source if advisory else ""
         row["summary"] = advisory.summary[:800] if advisory else ""
         rows.append(row)
     data = {

@@ -10,22 +10,34 @@ from .extract import extract, is_advisory
 from .flags import WritesStopped
 from .gitlab import MAX_TICKETS_PER_RUN
 from .http import FetchError
-from .matcher import match, normalise
-from .models import Status
+from .matcher import combine, match, normalise
+from .models import Advisory, Status
 from .report import render
 from .store import now
 
 OVERLAP = timedelta(hours=2)               # re-read a little, so late entries are not missed
+MAX_AGENT_RUNS = 20                        # limits the Claude cost of one run
 FEED_ERRORS = (FetchError, KeyError, TypeError, ValueError)
 
 
-def poll(store, run_id, nvd, blogs, client=None, first_days=7):
+def poll(store, run_id, nvd, blogs, client=None, first_days=7, github=None, projects=(),
+         say=lambda text: None):
     errors, until = [], now()
 
     def since(feed):
         last = store.checkpoint(feed)
         return last - OVERLAP if last else until - timedelta(days=first_days)
 
+    if github:
+        say("Reading GitHub advisories for your packages...")
+        try:
+            found = github.poll(projects)
+            store.replace_source("github", found)
+            store.log(run_id, "feed", feed="github", read=len(found))
+        except FEED_ERRORS as exc:
+            errors.append(f"github: {exc}")
+
+    say("Reading NVD. This can take a few minutes...")
     try:
         found = nvd.poll(since("nvd"), until)
         store.save_advisories(found, ("nvd", until.isoformat()))
@@ -34,6 +46,7 @@ def poll(store, run_id, nvd, blogs, client=None, first_days=7):
         errors.append(f"nvd: {exc}")
 
     for feed in blogs:
+        say(f"Reading {feed.name}...")
         try:
             posts = feed.poll(since(feed.name), until)
             if feed.gap and store.checkpoint(feed.name):
@@ -61,6 +74,26 @@ def poll(store, run_id, nvd, blogs, client=None, first_days=7):
     for error in errors:
         store.log(run_id, "error", message=error)
     return errors
+
+
+def grouped(advisories):
+    """Puts records about the same CVE together. Returns {id: [advisories]}."""
+    groups = {}
+    for a in advisories:
+        groups.setdefault(a.cve or a.id, []).append(a)
+    return groups
+
+
+def merged(group_id, group):
+    """One advisory for display and for the agent. GitHub's text comes first."""
+    group = sorted(group, key=lambda a: a.source != "github")
+    first = group[0]
+    title = first.title if first.title.startswith(group_id) or first.source not in ("github", "nvd") \
+        else f"{group_id}: {first.title}"
+    return Advisory(group_id, " + ".join(sorted({a.source for a in group})), title, first.url, first.published,
+                    "\n\n".join(a.summary for a in group), next((a.severity for a in group if a.severity), ""),
+                    [r for a in group for r in a.ranges], any(a.conditional for a in group),
+                    "" if first.source == "github" else first.unresolved)
 
 
 def unanalysed(advisories, projects):
@@ -99,10 +132,15 @@ def _fingerprint(advisory, finding, project):
 
 def evaluate(store, run_id, projects, client=None, use_agent=False):
     """Re-checks every stored advisory, because the projects may have changed."""
-    keys = set()
-    for advisory in store.advisories():
+    keys, agent_runs, waiting = set(), 0, 0
+    for group_id, group in grouped(store.advisories()).items():
+        advisory = merged(group_id, group)
         for project in projects:
-            for finding in match(advisory, project):
+            by_version = {}
+            for found in (f for a in group for f in match(a, project)):
+                found.advisory_id = group_id
+                by_version.setdefault(found.key, []).append(found)
+            for finding in map(combine, by_version.values()):
                 keys.add(finding.key)
                 digest = ""
                 if use_agent and client and needs_agent(advisory, finding):
@@ -110,13 +148,18 @@ def evaluate(store, run_id, projects, client=None, use_agent=False):
                     old, old_digest = store.previous(finding.key)
                     if old and old_digest == digest:
                         continue           # nothing changed, do not pay for the agent twice
-                    triage(advisory, finding, project, client)
-                    store.log(run_id, "agent", key=finding.key, status=finding.status.value, reason=finding.reason)
-                    if "agent failed" in finding.reason:
-                        digest = ""        # try again next run
+                    if agent_runs >= MAX_AGENT_RUNS:
+                        waiting, digest = waiting + 1, ""   # stays affected, checked next run
+                    else:
+                        agent_runs += 1
+                        triage(advisory, finding, project, client)
+                        store.log(run_id, "agent", key=finding.key, status=finding.status.value, reason=finding.reason)
+                        if "agent failed" in finding.reason:
+                            digest = ""    # try again next run
                 store.save_finding(finding, digest)
     gone = store.prune(keys)
     store.log(run_id, "evaluated", projects=len(projects), findings=len(keys), removed=gone)
+    return waiting
 
 
 def publish(store, run_id, flags, gitlab):

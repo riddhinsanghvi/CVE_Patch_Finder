@@ -12,12 +12,12 @@ Python 3.9+ and no pip packages.
 # Part 1: Advisory pipeline
 
 ```
- NVD ----------+
- StepSecurity -+-> read and extract -> three-tier match -> Claude agent -> report
- Sysdig -------+                        (all projects)     (if enabled)      |
-                                                                             v
-                                               kill switch -> GitLab merge request
-                                                          -> GitLab issues (off by default)
+ GitHub --+
+ NVD -----+-> read and extract -> three-tier match -> Claude agent -> report and dashboard
+ Sysdig --+                        (all projects)     (if enabled)      |
+                                                                        v
+                                          kill switch -> GitLab merge request
+                                                     -> GitLab issues (off by default)
 ```
 
 ## Try it in one minute, no keys needed
@@ -33,7 +33,7 @@ Open `state/dashboard.html` in a browser to see the results. A Markdown report i
 
 ![Dashboard showing findings for the demo app](docs/dashboard.png)
 
-The example shows the demo app checked against the 44 CVEs in its Snyk report and one recent CVE.
+The example shows the demo app checked against GitHub advisories and NVD records from December 2026.
 
 Every run writes `state/dashboard.html`, a single file that works offline. You can filter findings by status, project and severity, and open each one to see the reason and any proof the agent quoted. Feed errors and blind spots are shown too.
 
@@ -94,30 +94,40 @@ If the permit is missing, expired or damaged, writes stop.
 ## Set up
 
 1. List your projects in `config/projects.json`. Supported: `package-lock.json` (v2, v3) and `requirements.txt`.
-2. Set environment variables as needed: `ANTHROPIC_API_KEY`, `ADVISORY_MODEL`, `NVD_API_KEY`, `GITLAB_URL`, `GITLAB_PROJECT`, `GITLAB_TOKEN`, `GITLAB_TARGET_BRANCH`.
+2. Set environment variables as needed: `ANTHROPIC_API_KEY`, `ADVISORY_MODEL`, `NVD_API_KEY`, `GITHUB_TOKEN`, `GITLAB_URL`, `GITLAB_PROJECT`, `GITLAB_TOKEN`, `GITLAB_TARGET_BRANCH`.
 3. For hourly runs, use the schedule described in `.gitlab-ci.yml`.
 
 `python -m advisory_pipeline metrics` prints real counts from your own database.
 
 ## How well does it match?
 
-Checked against the Snyk report in this repo with `scripts/compare_with_snyk.py`. Of 47 Snyk findings that have a CVE:
+Checked against the Snyk report in this repo, using GitHub's published advisory files and NVD records from December 2026. `scripts/compare_with_snyk.py` repeats the check with current data. Of 47 Snyk findings that have a CVE:
 
 | Result | Count |
 |---|---|
-| Affected, same as Snyk | 40 |
-| Needs review | 5 |
+| Affected, same as Snyk | 45 |
 | Different answer | 2 |
 
-The two differences come from NVD's data. For CVE-2020-28168, NVD starts the affected range at axios 0.19.0. For CVE-2019-16772, NVD names a different package, `serialize-to-js`.
+- CVE-2024-11831 (serialize-javascript 1.7.0): GitHub's affected range does not include this version.
+- CVE-2019-16772 (serialize-javascript 1.7.0): NVD names a different package, `serialize-to-js`.
+
+With NVD alone, only 40 of the 47 were marked affected.
+
+## Where the data comes from
+
+- **GitHub Advisory Database:** asked about every package you use, so it returns old and new advisories. It uses the real npm and PyPI names. This sends your package names to GitHub, but not your versions or code.
+- **NVD:** new and changed CVEs since the last run. Most new CVEs have not been analysed by NVD yet, so the pipeline then uses the versions stated by the reporter in the same record.
+- **Sysdig:** new blog articles about attacks and vulnerabilities.
+
+When sources disagree about a CVE, "affected" wins and the reason says who disagrees.
 
 ## Known limits
 
-- Most new CVEs have not been analysed by NVD yet. For those, the pipeline uses the version data that the reporter (for example GitHub) put in the same record. It rarely names the ecosystem, so these usually match at tier 3.
-- All version ranges come from NVD records, so their gaps and mistakes carry over. Snyk also reported 5 issues that have no CVE, which this pipeline cannot see.
-- Advisory and package names do not always match (`node-glob` is `glob` on npm), so some CVEs can be missed. If the description opens with an installed package name, the CVE is listed for a person to read.
-- The first run looks back 7 days (`--first-days`). Older CVEs need `import-nvd`.
+- Snyk also reported 5 issues without a CVE. This pipeline does not list them.
+- If a CVE is not in GitHub's database and NVD uses a different package name, it can be missed. If the description opens with an installed package name, it is listed for a person to read.
+- GitHub allows 60 requests an hour without a token. Set `GITHUB_TOKEN` if you have many projects.
 - Without an API key, blog articles are only searched for CVE IDs and `package@version` text.
+- The agent checks at most 20 findings per run to limit cost. The rest stay affected and are checked on later runs.
 
 ## Tests
 

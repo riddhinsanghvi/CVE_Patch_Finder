@@ -1,6 +1,6 @@
 # Create an hourly pipeline schedule in GitLab to run "advisory-run".
 # Set these as masked and protected CI/CD variables, never in this file:
-#   ANTHROPIC_API_KEY, GITLAB_TOKEN, NVD_API_KEY (optional)
+#   ANTHROPIC_API_KEY, GITLAB_TOKEN, NVD_API_KEY and GITHUB_TOKEN (optional)
 # State is kept in the CI cache. A cleared cache means one fresh look-back, and it
 # also clears the kill switch permit, so writes stop until someone allows them again.
 # If a run is lost with its cache, set FIRST_DAYS to cover the gap.

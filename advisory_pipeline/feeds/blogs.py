@@ -1,7 +1,7 @@
-"""StepSecurity and Sysdig blog feeds.
+"""Sysdig blog feed.
 
-The feeds carry little detail (Sysdig descriptions are empty), so the article
-page is fetched too. Only pages on the feed's own host are ever requested.
+The feed carries only titles (its descriptions are empty), so the article page is
+fetched too. Only pages on the feed's own host are ever requested.
 """
 import re
 import xml.etree.ElementTree as ET
@@ -13,7 +13,6 @@ from urllib.parse import urlparse
 from ..http import FetchError, request
 
 FEEDS = {
-    "stepsecurity": "https://www.stepsecurity.io/blog/rss.xml",
     "sysdig": "https://www.sysdig.com/blog/rss.xml",
 }
 

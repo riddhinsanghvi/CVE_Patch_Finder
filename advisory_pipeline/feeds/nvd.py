@@ -99,32 +99,34 @@ def _reported(affected):
             text = str(v.get("version", ""))
             limit = v.get("lessThan") or v.get("lessThanOrEqual")
             stated.append(f"{name} {text}" + (f" up to {limit}" if limit else ""))
-            ranges.append(_reported_range(name, ecosystem, text, v))
+            if v.get("status") != "affected" or v.get("changes"):
+                ranges.append(AffectedRange(name, ecosystem, parseable=False))
+            elif limit:
+                start = "" if text in ("", "0", "*", "unspecified") else text
+                ranges.append(AffectedRange(name, ecosystem, start=start, end=limit,
+                                            end_inclusive=not v.get("lessThan"), parseable="*" not in limit))
+            else:
+                ranges.append(parse_range(name, ecosystem, text))
     return ranges, stated
 
 
-def _reported_range(name, ecosystem, text, v):
+def parse_range(name, ecosystem, text):
+    """Reads text such as ">= 13.0.5, < 14.0.6"."""
     rng = AffectedRange(name, ecosystem)
-    limit = v.get("lessThan") or v.get("lessThanOrEqual")
-    if v.get("status") != "affected" or v.get("changes"):
+    for part in text.split(","):
+        m = re.fullmatch(r"\s*(>=|<=|<|>|=)?\s*(v?\d[\w.+-]*)\s*", part)
+        op = m and (m.group(1) or "=")
+        slot = {">": "start", ">=": "start", "<": "end", "<=": "end", "=": "exact"}.get(op)
+        if not m or getattr(rng, slot):
+            rng.parseable = False          # not understood, or two limits of the same kind
+            continue
+        setattr(rng, slot, m.group(2))
+        if slot == "start":
+            rng.start_inclusive = op == ">="
+        elif slot == "end":
+            rng.end_inclusive = op == "<="
+    if rng.exact and (rng.start or rng.end):
         rng.parseable = False
-    elif limit:
-        rng.start = "" if text in ("", "0", "*", "unspecified") else text
-        rng.end, rng.end_inclusive = limit, not v.get("lessThan")
-        rng.parseable = "*" not in limit
-    else:
-        for part in text.split(","):
-            m = re.fullmatch(r"\s*(>=|<=|<|>|=)?\s*(v?\d[\w.+-]*)\s*", part)
-            if not m:
-                rng.parseable = False
-            elif m.group(1) in (">", ">="):
-                rng.start, rng.start_inclusive = m.group(2), m.group(1) == ">="
-            elif m.group(1) in ("<", "<="):
-                rng.end, rng.end_inclusive = m.group(2), m.group(1) == "<="
-            else:
-                rng.exact = m.group(2)
-        if rng.exact and (rng.start or rng.end):
-            rng.parseable = False
     return rng
 
 

@@ -27,7 +27,7 @@ class AffectedRange:
 @dataclass
 class Advisory:
     id: str
-    source: str                            # nvd | stepsecurity | sysdig
+    source: str                            # nvd | github | sysdig
     title: str
     url: str = ""
     published: str = ""
@@ -36,6 +36,7 @@ class Advisory:
     ranges: list = field(default_factory=list)
     conditional: bool = False              # depends on platform or configuration
     unresolved: str = ""                   # why a human must read it, if set
+    cve: str = ""                          # CVE for an advisory that has its own ID
 
     def to_dict(self):
         return asdict(self)
@@ -77,6 +78,7 @@ class Finding:
     severity: str = ""
     url: str = ""
     evidence: list = field(default_factory=list)
+    source: str = ""
 
     @property
     def key(self):

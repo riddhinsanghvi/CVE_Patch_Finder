@@ -17,6 +17,9 @@ from .models import Finding, Status
 from .versions import declared_interval, in_range, interval_overlap
 
 
+NAME_HIT = "name and version match, but the advisory does not state the ecosystem"
+
+
 def normalise(name):
     return re.sub(r"[-_.]+", "-", (name or "").lower())
 
@@ -54,16 +57,36 @@ def _decide(advisory, project, dep, ranges):
         tier = 2 if known else 3
         shown = dep.declared or "unknown"
 
-    unknown = unknown or advisory.source != "nvd" or all(r.exact for r in ranges)
+    if advisory.source != "github":        # GitHub reviews its version lists, the others are partial
+        unknown = unknown or advisory.source != "nvd" or all(r.exact for r in ranges)
     if hit:
         status, reason = Status.AFFECTED, f"{shown} is inside an affected range"
     elif weak:
         status = Status.NEEDS_REVIEW
         reason = (f"{shown} may resolve to an affected version" if known
-                  else "name and version match, but the advisory does not state the ecosystem")
+                  else NAME_HIT)
     elif unknown:
         status, reason = Status.NEEDS_REVIEW, f"{shown} could not be safely ruled out"
     else:
         status, reason = Status.NOT_AFFECTED, f"{shown} is outside every affected range"
     return Finding(advisory.id, project.name, dep.name, shown, status, tier, reason,
-                   advisory.severity, advisory.url)
+                   advisory.severity, advisory.url, source=advisory.source)
+
+
+def combine(findings):
+    """One answer from several sources about the same CVE, project and version.
+
+    Affected wins over everything. "Not affected" from GitHub may settle a "needs
+    review" that comes from missing data, because it knows the exact package. It never
+    overrides "affected", or a review where another source lists this version."""
+    best = {}
+    for f in findings:
+        best.setdefault(f.status, f)
+    clear = next((f for f in findings if f.status is Status.NOT_AFFECTED and f.source == "github"), None)
+    listed = next((f for f in findings if f.reason == NAME_HIT), None)
+    pick = (best.get(Status.AFFECTED) or listed or clear or best.get(Status.NEEDS_REVIEW) or findings[0])
+    if pick.status is Status.AFFECTED and Status.NOT_AFFECTED in best:
+        pick.reason += f" according to {pick.source}, but {best[Status.NOT_AFFECTED].source} says it is not"
+    pick.severity = pick.severity or next((f.severity for f in findings if f.severity), "")
+    pick.source = " + ".join(sorted({f.source for f in findings}))
+    return pick

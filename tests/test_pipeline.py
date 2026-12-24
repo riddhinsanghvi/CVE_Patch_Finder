@@ -13,6 +13,7 @@ from unittest import mock
 from advisory_pipeline import agent, dashboard, extract, inventory, pipeline
 from advisory_pipeline.cli import main
 from advisory_pipeline.feeds.blogs import BlogFeed, Post
+from advisory_pipeline.feeds.github import GitHubFeed, parse_advisory
 from advisory_pipeline.feeds.nvd import NvdFeed, parse_cve
 from advisory_pipeline.flags import KillSwitch, WritesStopped, load_flags
 from advisory_pipeline.gitlab import GitLab
@@ -126,9 +127,78 @@ class Matching(unittest.TestCase):
             self.assertEqual(self.status(adv, Dependency("p", "npm", "9.0.0"))[0], Status.NEEDS_REVIEW, extra)
 
     def test_blog_can_raise_but_never_rule_out(self):
-        adv = advisory(AffectedRange("p", "npm", exact="1.0.1"), source="stepsecurity")
+        adv = advisory(AffectedRange("p", "npm", exact="1.0.1"), source="sysdig")
         self.assertEqual(self.status(adv, Dependency("p", "npm", "1.0.1"))[0], Status.AFFECTED)
         self.assertEqual(self.status(adv, Dependency("p", "npm", "1.0.2"))[0], Status.NEEDS_REVIEW)
+
+
+def github(package, ranges, cve_id="CVE-2026-137196", ghsa="GHSA-qxr8-q827-836c", **extra):
+    return {"ghsa_id": ghsa, "cve_id": cve_id, "summary": "s", "description": "d", "severity": "medium",
+            "html_url": f"https://github.com/advisories/{ghsa}", "withdrawn_at": None,
+            "vulnerabilities": [{"package": {"ecosystem": "npm", "name": package}, "vulnerable_version_range": r}
+                                for r in ranges], **extra}
+
+
+class GitHubSource(unittest.TestCase):
+    def evaluate(self, dep, *advisories):
+        store, p = Store(":memory:"), project(dep)
+        store.save_advisories(advisories)
+        pipeline.evaluate(store, "r", [p])
+        groups = pipeline.grouped(store.advisories())
+        unread = pipeline.unanalysed([pipeline.merged(i, g) for i, g in groups.items()], [p])
+        return [(f.advisory_id, f.status, f.source) for f in store.findings()], unread
+
+    def test_settles_the_glob_case(self):
+        records = parse_cve(cve("CVE-2026-137196")), parse_advisory(github("glob", [">= 13.0.5, <= 14.0.5"]))
+        for version, want in (("7.2.3", Status.NOT_AFFECTED), ("13.0.5", Status.AFFECTED), ("14.0.6", Status.NOT_AFFECTED)):
+            found, unread = self.evaluate(Dependency("glob", "npm", version), *records)
+            self.assertEqual(found, [("CVE-2026-137196", want, "github")])
+            self.assertEqual(unread, [])
+
+    def test_affected_wins_when_sources_disagree(self):
+        nvd = parse_cve(cve("CVE-2019-10744"))
+        gh = parse_advisory(github("lodash", ["< 4.0.0"], "CVE-2019-10744"))
+        dep = Dependency("lodash", "npm", "4.17.4")
+        self.assertEqual(self.evaluate(dep, nvd, gh)[0], [("CVE-2019-10744", Status.AFFECTED, "github + nvd")])
+        gh = parse_advisory(github("lodash", ["<= 4.17.20"], "CVE-2019-10744"))
+        self.assertEqual(self.evaluate(Dependency("lodash", "npm", "4.17.12"), nvd, gh)[0][0][1], Status.AFFECTED)
+
+    def test_github_does_not_clear_a_version_the_reporter_lists(self):
+        nvd = parse_cve(cve("CVE-2026-137196"))
+        for r in nvd.ranges:
+            r.package = "glob"
+        gh = parse_advisory(github("glob", [">= 14.0.0, < 14.0.6"]))
+        self.assertEqual(self.evaluate(Dependency("glob", "npm", "13.0.6"), nvd, gh)[0][0][1], Status.NEEDS_REVIEW)
+
+    def test_unclear_range_is_not_safe(self):
+        for text in ("", "all", "= 1.0.0, = 1.0.1", "< 2.0.0, < 3.0.0"):
+            gh = parse_advisory(github("p", [text]))
+            self.assertEqual(self.evaluate(Dependency("p", "npm", "9.0.0"), gh)[0][0][1], Status.NEEDS_REVIEW, text)
+
+    def test_reads_every_page_and_skips_withdrawn(self):
+        urls = []
+
+        def fetch(url, headers):
+            urls.append(url)
+            if "type=reviewed" in url and "after" not in url:
+                return [github("p", ["< 1"], ghsa="GHSA-1")], url + "&after=x"
+            return [github("p", ["< 1"], ghsa="GHSA-2", withdrawn_at="2026-01-01")] if "after" in url else [], None
+        found = GitHubFeed(fetch).poll([project(Dependency("@a/p", "npm", "1.0.0"))])
+        self.assertEqual([a.id for a in found], ["GHSA-1"])
+        self.assertEqual(len(urls), 3)
+        self.assertIn("affects=%40a%2Fp", urls[0])
+
+    def test_withdrawn_later_is_removed_but_failure_keeps_old_data(self):
+        def fail(*a):
+            raise FetchError("HTTP 403")
+        store = Store(":memory:")
+        store.save_advisories([parse_advisory(github("p", ["< 1"]))])
+        nvd = NvdFeed(lambda *a: {"totalResults": 0, "vulnerabilities": []}, lambda s: None)
+        p = [project(Dependency("p", "npm", "0.1.0"))]
+        self.assertEqual(pipeline.poll(store, "r", nvd, [], github=GitHubFeed(fail), projects=p), ["github: HTTP 403"])
+        self.assertEqual(len(store.advisories()), 1)
+        pipeline.poll(store, "r", nvd, [], github=GitHubFeed(lambda *a: ([], None)), projects=p)
+        self.assertEqual(store.advisories(), [])
 
 
 class Inventory(unittest.TestCase):
@@ -391,6 +461,18 @@ class EndToEnd(unittest.TestCase):
             report = next(Path(d, "reports").glob("*.md")).read_text()
         self.assertIn("| CVE-2019-10744 | vulnerable-shopping-app | lodash | 4.17.4 | CRITICAL | 1 |", report)
         self.assertIn('"projects": 1', out.getvalue())
+
+    def test_agent_runs_are_limited_and_continue_next_time(self):
+        store = Store(":memory:")
+        store.save_advisories([parse_cve(cve("CVE-2019-10744")), parse_cve(cve("CVE-2022-29078"))])
+        projects = [inventory.load_project("shop", ROOT / "vulnerable-shopping-app")]
+        reply = call("submit_verdict", verdict="inconclusive", condition="", reason="", evidence=[])
+        client = FakeClaude(reply, reply)
+        with mock.patch.object(pipeline, "MAX_AGENT_RUNS", 1):
+            self.assertEqual(pipeline.evaluate(store, "a", projects, client, True), 1)
+            self.assertEqual({f.status for f in store.findings()}, {Status.AFFECTED})
+            self.assertEqual(pipeline.evaluate(store, "b", projects, client, True), 0)
+        self.assertEqual(len(client.seen), 2)
 
     def test_agent_is_not_paid_twice_for_the_same_input(self):
         store = Store(":memory:")

@@ -38,6 +38,14 @@ class Store:
             if checkpoint:
                 self.db.execute("INSERT OR REPLACE INTO checkpoints VALUES(?,?)", checkpoint)
 
+    def replace_source(self, source, advisories):
+        """For a source that returns its full list each time, so withdrawn entries go away."""
+        keep = {a.id for a in advisories}
+        gone = [(i,) for (i,) in self.db.execute("SELECT id FROM advisories WHERE source=?", (source,)) if i not in keep]
+        with self.db:
+            self.db.executemany("DELETE FROM advisories WHERE id=?", gone)
+        self.save_advisories(advisories)
+
     def advisories(self):
         return [Advisory.from_dict(json.loads(r[0])) for r in self.db.execute("SELECT data FROM advisories ORDER BY id")]
 

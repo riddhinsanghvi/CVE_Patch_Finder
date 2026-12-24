@@ -33,7 +33,8 @@ function matches(f) {
 }
 
 function detail(f) {
-  const cell = el("td", { colSpan: 7 }, el("p", {}, el("strong", {}, "Why: "), f.reason));
+  const cell = el("td", { colSpan: 7 }, el("p", {}, el("strong", {}, "Why: "), f.reason),
+    el("p", {}, el("strong", {}, "Sources: "), f.source, ...(/^CVE-[\d-]+$/.test(f.advisory_id) ? [". ", link("Open the NVD page", "https://nvd.nist.gov/vuln/detail/" + f.advisory_id)] : [])));
   if (f.evidence.length) {
     cell.append(el("p", {}, el("strong", {}, "Quoted proof. Check that it really blocks the problem:")));
     for (const e of f.evidence)
