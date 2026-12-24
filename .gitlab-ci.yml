@@ -40,5 +40,6 @@ advisory-run:
     - python -m advisory_pipeline run --first-days "$FIRST_DAYS"
   artifacts:
     when: always
-    paths: [state/reports/]
+    access: developer   # the results list weaknesses, so keep them off public pages
+    paths: [state/reports/, state/dashboard.html]
     expire_in: 90 days

@@ -27,7 +27,19 @@ python -m advisory_pipeline import-nvd tests/fixtures/nvd/CVE-2019-10744.json te
 python -m advisory_pipeline run --no-poll
 ```
 
-The report is written to `state/reports/`. To read the live feeds, leave out `--no-poll`.
+Open `state/dashboard.html` in a browser to see the results. A Markdown report is also written to `state/reports/`. To read the live feeds, leave out `--no-poll`.
+
+## Dashboard
+
+![Dashboard showing findings for the demo app](docs/dashboard.png)
+
+The example shows the demo app checked against the 44 CVEs in its Snyk report.
+
+Every run writes `state/dashboard.html`, a single file that works offline. You can filter findings by status, project and severity, and open each one to see the reason and any proof the agent quoted. Feed errors and blind spots are shown too.
+
+It is read only on purpose. Approvals happen in GitLab, where logins and history already exist.
+
+**Do not publish the dashboard for real projects.** It is a list of their weaknesses.
 
 ## The three matching tiers
 

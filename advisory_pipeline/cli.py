@@ -5,6 +5,7 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
+from . import dashboard
 from .claude import ClaudeClient
 from .feeds.blogs import FEEDS, BlogFeed
 from .feeds.nvd import NvdFeed, parse_cve
@@ -75,9 +76,14 @@ def main(argv=None):
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(render(run_id, findings, projects, unread, errors, waiting), encoding="utf-8")
 
+    page = state / "dashboard.html"
+    page.write_text(dashboard.build(run_id, now(), findings, advisories, projects, unread, errors, waiting,
+                                    flags, switch.is_open()), encoding="utf-8")
+
     counts = Counter(f.status.value for f in findings)
     print("Results: " + ", ".join(f"{s.value} {counts[s.value]}" for s in Status))
     print(f"Report:  {report}")
+    print(f"Browser: {page}")
     if flags["agent"] and client is None:
         print("Agent:   flag is on but ANTHROPIC_API_KEY is not set, version results kept as they are")
     for note in publish(store, run_id, flags, GitLab.from_env(switch)):

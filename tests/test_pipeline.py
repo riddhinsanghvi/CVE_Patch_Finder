@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-from advisory_pipeline import agent, extract, inventory, pipeline
+from advisory_pipeline import agent, dashboard, extract, inventory, pipeline
 from advisory_pipeline.cli import main
 from advisory_pipeline.feeds.blogs import BlogFeed, Post
 from advisory_pipeline.feeds.nvd import NvdFeed, parse_cve
@@ -366,6 +366,7 @@ class EndToEnd(unittest.TestCase):
             main(base + ["import-nvd", *map(str, sorted(NVD.glob("*.json")))])
             self.assertEqual(main(base + ["run", "--no-poll"]), 0)
             main(base + ["metrics"])
+            self.assertIn("CVE-2019-10744", Path(d, "dashboard.html").read_text(encoding="utf-8"))
             report = next(Path(d, "reports").glob("*.md")).read_text()
         self.assertIn("| CVE-2019-10744 | vulnerable-shopping-app | lodash | 4.17.4 | CRITICAL | 1 |", report)
         self.assertIn('"projects": 1', out.getvalue())
@@ -379,6 +380,18 @@ class EndToEnd(unittest.TestCase):
         pipeline.evaluate(store, "a", projects, client, True)
         pipeline.evaluate(store, "b", projects, client, True)
         self.assertEqual(len(client.seen), 1)
+
+
+class Dashboard(unittest.TestCase):
+    def test_untrusted_text_cannot_leave_the_data_block(self):
+        bad = "</script><script>alert(1)</script> %DATA% %JS%"
+        adv = advisory(AffectedRange("p", "npm", exact="1.0.0"), summary=bad)
+        p = project(Dependency("p", "npm", "1.0.0"))
+        html = dashboard.build("r", datetime.now(UTC), match(adv, p), [adv], [p], errors=[bad])
+        self.assertEqual(html.count("</script>"), 2)
+        block = html.split('id="data">')[1].split("</script>")[0]
+        self.assertEqual(json.loads(block)["findings"][0]["summary"], bad)
+        self.assertNotIn("_HASH%", html)
 
 
 class Patcher(unittest.TestCase):
