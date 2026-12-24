@@ -652,6 +652,15 @@ class Reports(unittest.TestCase):
         plan = self.report("one").plan()
         self.assertEqual([(p["version"], p["target"], p["count"], p["major"]) for p in plan], [("1.0.0", "1.3.0", 2, False)])
 
+    def test_last_affected_version_without_a_named_fix(self):
+        # Real case: form-data, "up to 4.0.6 is affected"
+        adv = Advisory("CVE-3", "nvd", "t", ranges=[AffectedRange("p", "npm", start="4.0.0", end="4.0.6", end_inclusive=True)])
+        p = Project("one", ".", [Dependency("p", "npm", "4.0.6")])
+        context = dashboard.collect("r", datetime.now(UTC), [], [adv], [p])
+        html = export.to_html(export.Report(context, match(adv, p), [adv]))
+        self.assertIn("to a version above 4.0.6", html)
+        self.assertIn("<td>Above 4.0.6</td>", html)
+
     def test_one_project_does_not_leak_another(self):
         report = self.report("one")
         for text in (export.to_html(report), export.to_cyclonedx(report)):

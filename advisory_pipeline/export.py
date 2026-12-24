@@ -76,15 +76,21 @@ class Report:
     def having(self, status):
         return [f for f in self.findings if f.status is status]
 
-    def fixed_in(self, finding):
-        """The first fixed version for the range that the installed version is in."""
+    def _hit(self, finding):
+        """The affected ranges that the installed version is in."""
         advisory = self.advisories.get(finding.advisory_id)
-        fixes = [r.fixed for r in (advisory.ranges if advisory else [])
-                 if r.fixed and r.ecosystem in ("", finding.ecosystem)
-                 and normalise(r.package) == normalise(finding.package)
-                 and in_range(finding.version, r, finding.ecosystem)]
-        known = [v for v in fixes if parse(v, finding.ecosystem)]
-        return max(known, key=lambda v: parse(v, finding.ecosystem)) if known else ""
+        return [r for r in (advisory.ranges if advisory else [])
+                if r.ecosystem in ("", finding.ecosystem) and normalise(r.package) == normalise(finding.package)
+                and in_range(finding.version, r, finding.ecosystem)]
+
+    def fixed_in(self, finding):
+        """The first fixed version, or "above X" if the source only gives the last affected one."""
+        hit, eco = self._hit(finding), finding.ecosystem
+        known = [r.fixed for r in hit if r.fixed and parse(r.fixed, eco)]
+        if known:
+            return max(known, key=lambda v: parse(v, eco))
+        last = [r.end for r in hit if r.end and r.end_inclusive and parse(r.end, eco)]
+        return "above " + max(last, key=lambda v: parse(v, eco)) if last and len(last) == len(hit) else ""
 
     def target(self, ecosystem, package, installed):
         """Lowest fixed version above the installed one with no known affected range."""
@@ -104,8 +110,11 @@ class Report:
             groups.setdefault((f.project, f.ecosystem, f.package, f.version), []).append(f)
         out = []
         for (project, ecosystem, package, version), items in groups.items():
-            target = self.target(ecosystem, package, version)
-            out.append({"project": project, "package": package, "version": version, "target": target,
+            target, above = self.target(ecosystem, package, version), ""
+            if not target:
+                fixes = [self.fixed_in(f) for f in items]
+                above = fixes[0] if len(set(fixes)) == 1 and fixes[0].startswith("above ") else ""
+            out.append({"project": project, "package": package, "version": version, "target": target, "above": above,
                         "major": bool(target) and _series(target) != _series(version),
                         "count": len(items), "worst": min((f.severity for f in items), key=rank),
                         "direct": items[0].direct, "dev": items[0].dev, "via": items[0].via})
@@ -338,7 +347,7 @@ def _finding(r, f, number):
     extra = "" if re.fullmatch(r"\S+ is inside an affected range", f.reason) else f"<br>{e(f.reason)}"
     text = (f"<strong>{e(adv.title if adv else f.advisory_id)}</strong><br>{e(_short(adv.summary, 260)) if adv else ''}{extra}"
             f"<br><span class='soft'>{e('. '.join(facts_line))}. </span>" + " ".join(a(u, n) for u, n in _named_links(f, adv)))
-    return [number, text, badge(f.severity) + score, "<br>".join(e(x) for x in dict.fromkeys(stated)), e(r.fixed_in(f)) or "Not listed"]
+    return [number, text, badge(f.severity) + score, "<br>".join(e(x) for x in dict.fromkeys(stated)), e(r.fixed_in(f).capitalize()) or "Not listed"]
 
 
 def _named_links(f, adv):
@@ -351,8 +360,10 @@ def _named_links(f, adv):
 
 
 def _action(p):
+    if p["above"]:
+        return f"Upgrade {e(p['package'])} from {e(p['version'])} to a version {e(p['above'])}. The source does not name the fixed version, so check the advisory"
     if not p["target"]:
-        return f"{e(p['package'])} {e(p['version'])}: no clean fixed version is known. Replace it or reduce how it is used"
+        return f"{e(p['package'])} {e(p['version'])}: the sources do not list a version that fixes everything. Check the advisories below"
     return f"Upgrade {e(p['package'])} from {e(p['version'])} to {e(p['target'])} or later" + (" (major version change)" if p["major"] else "")
 
 
@@ -473,7 +484,7 @@ def to_cyclonedx(r):
             v["advisories"] = [{"url": u} for u in _links(f, adv)]
         if f.status is Status.AFFECTED:
             fixed = r.fixed_in(f)
-            v["recommendation"] = f"Upgrade {f.package} to {fixed} or later" if fixed else "No fixed version is listed"
+            v["recommendation"] = f"Upgrade {f.package} to {fixed if not fixed.startswith('above') else 'a version ' + fixed}" if fixed else "No fixed version is listed"
         vulnerabilities.append(v)
     meta = {"timestamp": r.created.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "tools": {"components": [{"type": "application", "name": "CVE Patch Finder advisory pipeline", "version": VERSION}]},
