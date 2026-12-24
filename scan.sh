@@ -92,9 +92,9 @@ echo ""
 # ── Trigger pipeline if criticals found ──────────────────────────────────────
 if [ "$CRITICAL" != "0" ] && [ "$CRITICAL" != "?" ]; then
   echo "🚨  Critical vulnerabilities detected!"
-  echo "    Triggering CVE remediation pipeline..."
+  echo "    Next step: run the patcher."
   echo ""
-  python3 ./pipeline/cve_pipeline.py --report "$REPORT_FILE"
+  echo "    The patcher reads Snyk or npm audit reports, not Trivy. See README, step 2."
 else
   echo "✅  No critical vulnerabilities found."
 fi

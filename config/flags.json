@@ -1,0 +1,5 @@
+{
+  "agent": false,
+  "gitlab_mr": false,
+  "auto_ticket": false
+}

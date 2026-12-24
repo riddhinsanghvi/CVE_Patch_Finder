@@ -1,0 +1,44 @@
+# Create an hourly pipeline schedule in GitLab to run "advisory-run".
+# Set these as masked and protected CI/CD variables, never in this file:
+#   ANTHROPIC_API_KEY, GITLAB_TOKEN, NVD_API_KEY (optional)
+# State is kept in the CI cache. A cleared cache means one fresh look-back, and it
+# also clears the kill switch permit, so writes stop until someone allows them again.
+# If a run is lost with its cache, set FIRST_DAYS to cover the gap.
+image: python:3.12-slim
+
+variables:
+  FIRST_DAYS: "7"
+
+stages: [test, run]
+
+tests:
+  stage: test
+  script:
+    - python -m unittest discover -s tests -v
+
+advisory-run:
+  stage: run
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+  resource_group: advisory-pipeline
+  variables:
+    GITLAB_URL: $CI_SERVER_URL
+    GITLAB_PROJECT: $CI_PROJECT_PATH
+    GITLAB_TARGET_BRANCH: $CI_DEFAULT_BRANCH
+  cache:
+    key: advisory-state
+    paths: [state/]
+    when: always
+  script:
+    # Set ALLOW_WRITES_HOURS on the schedule to permit writes. Remove it to stop them.
+    - |
+      if [ -n "$ALLOW_WRITES_HOURS" ]; then
+        python -m advisory_pipeline allow-writes --hours "$ALLOW_WRITES_HOURS"
+      else
+        python -m advisory_pipeline stop-writes
+      fi
+    - python -m advisory_pipeline run --first-days "$FIRST_DAYS"
+  artifacts:
+    when: always
+    paths: [state/reports/]
+    expire_in: 90 days

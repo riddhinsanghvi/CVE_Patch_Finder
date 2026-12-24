@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -32,7 +33,7 @@ NVD_API         = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 NPM_REGISTRY    = "https://registry.npmjs.org"
 GITHUB_ADVISORY = "https://api.github.com/advisories"
 GITHUB_API      = "https://api.github.com/repos"
-NVD_DELAY       = 1.0   # NVD rate limit: 5 req / 30s without an API key
+NVD_DELAY       = 6.5   # NVD rate limit: 5 req / 30s without an API key
 GITHUB_DELAY    = 0.5   # GitHub API: 60 req/hr unauthenticated
 
 AUTO_THRESHOLD   = 80
@@ -50,6 +51,12 @@ SECURITY_KEYWORDS = [
 # cache for version safety checks so the same package@version is never
 # checked twice in a single run - saves API calls and rate limit delays
 _version_check_cache = {}
+
+# prefix for a check that could not run. "Could not check" must never look like "clean".
+UNVERIFIED = "[unverified]"
+
+# NVD results are per package, so one request covers every candidate version
+_nvd_package_cache = {}
 
 
 # Makes a GET request to the given URL and returns the parsed JSON response.
@@ -169,7 +176,7 @@ def find_parent_packages(app_dir, transitive_pkg):
     # first try npm ls which handles any depth automatically
     try:
         r = subprocess.run(
-            ["npm", "ls", transitive_pkg, "--json", "--all"],
+            [shutil.which("npm") or "npm", "ls", transitive_pkg, "--json", "--all"],
             cwd=str(Path(app_dir).resolve()),
             capture_output=True, text=True, timeout=30
         )
@@ -412,10 +419,14 @@ def check_nvd_for_version(package, version):
     if not is_valid_ver(version):
         return []
 
-    url  = f"{NVD_API}?keywordSearch={package}&resultsPerPage=20"
-    data = http_get(url, timeout=20)
+    if package not in _nvd_package_cache:
+        time.sleep(NVD_DELAY)
+        query = urllib.parse.quote(package)
+        _nvd_package_cache[package] = http_get(
+            f"{NVD_API}?keywordSearch={query}&resultsPerPage=2000", timeout=60)
+    data = _nvd_package_cache[package]
     if not data:
-        return []
+        return [f"{UNVERIFIED} NVD lookup failed"]
 
     found = []
     for item in data.get("vulnerabilities", []):
@@ -426,6 +437,14 @@ def check_nvd_for_version(package, version):
             for node in config.get("nodes", []):
                 for match in node.get("cpeMatch", []):
                     if not match.get("vulnerable", False):
+                        continue
+                    # the keyword search also returns other products that mention
+                    # this package, so check the product name in the CPE string
+                    cpe = match.get("criteria", "").replace("\\", "").split(":")
+                    name = package.split("/")[-1].lower().replace("_", "-")
+                    if len(cpe) < 6 or cpe[4].lower().replace("_", "-") != name:
+                        continue
+                    if cpe[5] not in ("*", "-") and ver_key(cpe[5]) != ver_key(version):
                         continue
 
                     ver_start   = match.get("versionStartIncluding", "")
@@ -460,10 +479,10 @@ def check_github_advisories(package, version):
     if not is_valid_ver(version):
         return []
 
-    url  = f"{GITHUB_ADVISORY}?ecosystem=npm&package={package}&per_page=10"
+    url  = f"{GITHUB_ADVISORY}?ecosystem=npm&affects={urllib.parse.quote(package)}&per_page=100"
     data = http_get(url, timeout=20)
-    if not data or not isinstance(data, list):
-        return []
+    if not isinstance(data, list):
+        return [f"{UNVERIFIED} GitHub advisory lookup failed"]
 
     found = []
     for advisory in data:
@@ -635,7 +654,8 @@ def check_version_safe(package, version, pkg_registry_data=None):
 #   check 5.0.1: all clean -> chosen = 5.0.1
 #
 # Input:  package name, fix_hint, all published versions, npm latest, registry data
-# Output: (chosen_version, is_latest) tuple
+# Output: (chosen_version, is_latest, verified) tuple. verified is False when the
+#         version was not confirmed clean, so it must not be auto-patched.
 def smart_version_picker(package, fix_hint, all_versions, latest, pkg_registry_data=None):
     # filter to versions >= fix_hint and sort newest first
     candidates = sorted(
@@ -644,27 +664,31 @@ def smart_version_picker(package, fix_hint, all_versions, latest, pkg_registry_d
     )
 
     if not candidates:
-        return fix_hint, False
+        return fix_hint, False, False
 
     for version in candidates:
         print(f"      Checking {version} (NVD + GitHub Advisories + changelog)...", end=" ", flush=True)
         issues = check_version_safe(package, version, pkg_registry_data)
+
+        if any(str(i).startswith(UNVERIFIED) for i in issues):
+            print("could not be checked")
+            print(f"      Stopping here: using fix_hint {fix_hint}, marked for review")
+            return fix_hint, fix_hint == latest, False
 
         if not issues:
             print("clean")
             is_latest = (version == latest)
             if not is_latest:
                 print(f"      NOTE: {latest} is the npm latest but was skipped - has known issues")
-            return version, is_latest
+            return version, is_latest, True
 
         print(f"found {len(issues)} issue(s): {', '.join(str(x) for x in issues[:2])}")
-        time.sleep(NVD_DELAY)
 
     # no clean version found above fix_hint - fall back to fix_hint itself
     # fix_hint resolves the original CVE so it is always safer than staying put
     print(f"      No fully clean version found above {fix_hint}")
     print(f"      Falling back to fix_hint {fix_hint} (resolves original CVE)")
-    return fix_hint, fix_hint == latest
+    return fix_hint, fix_hint == latest, False
 
 
 # Queries the npm registry to get all published versions, then calls
@@ -678,7 +702,7 @@ def get_latest_safe_version(package, fix_hint, installed):
     result = {
         "latest": "?", "latest_safe": "?", "all_versions": [],
         "deprecated": False, "deprecation_msg": "", "registry_found": False,
-        "is_latest": False,
+        "is_latest": False, "verified": False,
     }
 
     data = http_get(f"{NPM_REGISTRY}/{package}", timeout=20)
@@ -702,7 +726,7 @@ def get_latest_safe_version(package, fix_hint, installed):
         print(f"      Official repo: github.com/{owner}/{repo}")
 
     if fix_hint and is_valid_ver(fix_hint):
-        chosen, is_latest     = smart_version_picker(
+        chosen, is_latest, result["verified"] = smart_version_picker(
             package, fix_hint, all_versions, result["latest"], data
         )
         result["latest_safe"] = chosen
@@ -754,14 +778,22 @@ def apply_patch(pkg_json_path, package, version, is_transitive=False):
 
 # Runs the project's test suite using npm test after patches have been applied.
 # If the tests fail, returns False so the caller can roll back the changes.
-# Returns True if tests pass or if npm test can't be found.
+# Installs the patched versions first. Returns False if anything could not be run.
 # Input:  path to the app directory
-# Output: True if tests passed or were skipped, False if they failed
+# Output: True only if the tests ran and passed
 def run_tests(app_dir):
     print("\n    Running tests...")
     try:
+        npm = shutil.which("npm") or "npm"   # on Windows this finds npm.cmd
+        # install first, otherwise the tests run against the old versions
+        r = subprocess.run([npm, "install"], cwd=str(Path(app_dir).resolve()),
+                           capture_output=True, text=True, timeout=600)
+        if r.returncode != 0:
+            print("    npm install failed - rolling back\n")
+            print(r.stderr[-1500:])
+            return False
         r = subprocess.run(
-            ["npm", "test", "--", "--passWithNoTests"],
+            [npm, "test", "--", "--passWithNoTests"],
             cwd=str(Path(app_dir).resolve()),
             capture_output=True, text=True, timeout=120
         )
@@ -772,8 +804,8 @@ def run_tests(app_dir):
         print(r.stdout[-1500:])
         return False
     except Exception as e:
-        print(f"    Could not run tests: {e}\n")
-        return True
+        print(f"    Could not run tests: {e} - rolling back\n")
+        return False
 
 
 # Groups multiple vulnerability entries for the same package into one record.
@@ -843,6 +875,7 @@ def save_report(run_num, timestamp, report_file, assessments, applied, branched,
             f"| Target version | `{a['latest_safe']}` |",
             f"| npm latest | `{a['npm_latest']}` |",
             f"| Is npm latest | {'Yes' if a.get('is_latest') else 'No - newer version has known issues'} |",
+            f"| Confirmed clean | {'Yes' if a['verified'] else 'No - could not be confirmed'} |",
             f"| Confidence | {a['confidence']}% |",
             f"| Patch available | {'Yes' if a['patch_available'] else 'No'} |",
             f"| CVSS Score | {a['cvss_score']} |",
@@ -1019,6 +1052,10 @@ def main():
         conf  = confidence_score(nvd["cvss_score"])
         label = confidence_label(conf)
 
+        if label == "AUTO_PATCH" and not npm["verified"]:
+            label = "REVIEW"
+            print("    Note: target version was not confirmed clean -> REVIEW")
+
         if args.patch_all and label != "AUTO_PATCH":
             label = "AUTO_PATCH"
             print(f"    Note: --patch-all override applied")
@@ -1041,6 +1078,7 @@ def main():
             "latest_safe":     target,
             "npm_latest":      npm["latest"],
             "is_latest":       npm["is_latest"],
+            "verified":        npm["verified"],
             "is_transitive":   is_transitive,
             "confidence":      conf,
             "label":           label,
@@ -1061,9 +1099,14 @@ def main():
     print(f"[5/5] Applying patches{dry_note}...")
     print("")
 
+    rolled_back = False
     if not args.dry_run and os.path.exists(pkg_json):
         bak = pkg_json + ".bak_run1"
         shutil.copy(pkg_json, bak)
+        lock     = os.path.join(args.app_dir, "package-lock.json")
+        lock_bak = lock + ".bak_run1"
+        if os.path.exists(lock):
+            shutil.copy(lock, lock_bak)
         print(f"  Backup: {bak}\n")
 
         patched_count = 0
@@ -1079,6 +1122,10 @@ def main():
             if not run_tests(args.app_dir):
                 print("  Restoring original package.json...")
                 shutil.copy(bak, pkg_json)
+                if os.path.exists(lock_bak):
+                    shutil.copy(lock_bak, lock)
+                rolled_back = True
+                print("  Run 'npm install' to put the original packages back.")
         else:
             print("  Nothing to auto-patch")
 
@@ -1086,6 +1133,13 @@ def main():
     print("=" * 60)
     print("  RESULTS")
     print("=" * 60)
+    if rolled_back:
+        print("  ROLLED BACK: tests did not pass, nothing was changed")
+        manual_list += auto_list
+        auto_list = []
+        for a in assessments:
+            if a["label"] == "AUTO_PATCH":
+                a["label"] = "MANUAL"
     print(f"  Auto-patched   : {len(auto_list)}")
     for p in auto_list:
         print(f"    {p}")
@@ -1097,8 +1151,6 @@ def main():
         print(f"    {p}")
     print("=" * 60)
 
-    if not args.dry_run and auto_list:
-        print("\n  Run 'npm install' in your app folder to download the patched versions.")
 
     save_report(1, now, args.report, assessments, auto_list, review_list, manual_list)
     print("")

@@ -1,0 +1,5 @@
+{
+  "projects": [
+    {"name": "vulnerable-shopping-app", "path": "../vulnerable-shopping-app"}
+  ]
+}

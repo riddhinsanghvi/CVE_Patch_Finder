@@ -1,0 +1,416 @@
+import contextlib
+import importlib.util
+import io
+import json
+import tempfile
+import threading
+import unittest
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest import mock
+
+from advisory_pipeline import agent, extract, inventory, pipeline
+from advisory_pipeline.cli import main
+from advisory_pipeline.feeds.blogs import BlogFeed, Post
+from advisory_pipeline.feeds.nvd import NvdFeed, parse_cve
+from advisory_pipeline.flags import KillSwitch, WritesStopped, load_flags
+from advisory_pipeline.gitlab import GitLab
+from advisory_pipeline.http import FetchError
+from advisory_pipeline.matcher import match
+from advisory_pipeline.models import Advisory, AffectedRange, Dependency, Finding, Project, Status
+from advisory_pipeline.store import Store
+from advisory_pipeline.versions import declared_interval, in_range, interval_overlap, parse
+
+ROOT = Path(__file__).parent.parent
+NVD = Path(__file__).parent / "fixtures" / "nvd"
+UTC = timezone.utc
+
+
+def cve(name):
+    return json.loads((NVD / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def project(*deps, path="."):
+    return Project("app", str(path), list(deps))
+
+
+def advisory(*ranges, source="nvd", **kw):
+    return Advisory("CVE-1", source, "t", ranges=list(ranges), **kw)
+
+
+class Versions(unittest.TestCase):
+    def test_order(self):
+        ordered = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0", "1.2.0", "1.10.0"]
+        self.assertEqual(sorted(reversed(ordered), key=parse), ordered)
+
+    def test_unknown_formats_are_none(self):
+        for v in ("", "latest", "1.x", "git+https://x", None):
+            self.assertIsNone(parse(v))
+        self.assertIsNone(parse("1.0rc1", "pypi"))
+
+    def test_boundaries(self):
+        r = AffectedRange("p", "npm", start="1.0.0", end="2.0.0")
+        self.assertEqual([in_range(v, r) for v in ("0.9.9", "1.0.0", "1.9.9", "2.0.0")], [False, True, True, False])
+        r.end_inclusive = True
+        self.assertTrue(in_range("2.0.0", r))
+
+    def test_declared(self):
+        self.assertEqual(declared_interval("^0.2.3"), ("0.2.3", "0.3.0"))
+        self.assertIsNone(declared_interval(">=1 || 3"))
+        r = AffectedRange("p", "npm", end="1.5.0")
+        self.assertEqual(interval_overlap(("1.0.0", "2.0.0"), r), "partial")
+        self.assertEqual(interval_overlap(("1.5.0", "2.0.0"), r), "outside")
+        self.assertEqual(interval_overlap(("1.0.0", "1.4.0"), r), "inside")
+
+
+class Matching(unittest.TestCase):
+    def status(self, adv, dep):
+        found = match(adv, project(dep))
+        return (found[0].status, found[0].tier) if found else None
+
+    def test_real_nvd_records(self):
+        lodash = parse_cve(cve("CVE-2019-10744"))
+        self.assertEqual(self.status(lodash, Dependency("lodash", "npm", "4.17.4")), (Status.AFFECTED, 1))
+        self.assertEqual(self.status(lodash, Dependency("lodash", "npm", "4.17.12")), (Status.NOT_AFFECTED, 1))
+        ejs = parse_cve(cve("CVE-2022-29078"))
+        self.assertEqual(self.status(ejs, Dependency("ejs", "npm", "3.1.6")), (Status.AFFECTED, 1))
+
+    def test_tier_two(self):
+        adv = advisory(AffectedRange("p", "npm", end="1.5.0"))
+        self.assertEqual(self.status(adv, Dependency("p", "npm", declared="^1.0.0")), (Status.NEEDS_REVIEW, 2))
+        self.assertEqual(self.status(adv, Dependency("p", "npm", declared="^1.6.0")), (Status.NOT_AFFECTED, 2))
+        self.assertEqual(self.status(adv, Dependency("p", "npm", declared="*")), (Status.NEEDS_REVIEW, 2))
+
+    def test_tier_three_never_says_affected(self):
+        adv = advisory(AffectedRange("p", "", end="1.5.0"))
+        self.assertEqual(self.status(adv, Dependency("p", "npm", "1.0.0")), (Status.NEEDS_REVIEW, 3))
+
+    def test_other_ecosystem_is_not_matched(self):
+        self.assertIsNone(self.status(advisory(AffectedRange("p", "pypi", end="9")), Dependency("p", "npm", "1.0.0")))
+
+    def test_one_unknown_range_blocks_not_affected(self):
+        adv = advisory(AffectedRange("p", "npm", end="1.0.0"), AffectedRange("p", "npm", parseable=False))
+        self.assertEqual(self.status(adv, Dependency("p", "npm", "2.0.0"))[0], Status.NEEDS_REVIEW)
+
+    def test_single_listed_version_cannot_rule_others_out(self):
+        # Real case: NVD lists only axios 1.5.1, while older versions are affected too
+        adv = parse_cve(cve("CVE-2023-45857"))
+        self.assertEqual(self.status(adv, Dependency("axios", "npm", "0.18.0"))[0], Status.NEEDS_REVIEW)
+
+    def test_unanalysed_cves_are_shown(self):
+        cookie = advisory(unresolved="x", summary="cookie is a basic HTTP cookie parser")
+        other = advisory(unresolved="x", summary="A router sends a cookie")
+        p = project(Dependency("cookie", "npm", "0.3.1"))
+        self.assertEqual(pipeline.unanalysed([cookie, other], [p]), [cookie])
+
+    def test_blog_can_raise_but_never_rule_out(self):
+        adv = advisory(AffectedRange("p", "npm", exact="1.0.1"), source="stepsecurity")
+        self.assertEqual(self.status(adv, Dependency("p", "npm", "1.0.1"))[0], Status.AFFECTED)
+        self.assertEqual(self.status(adv, Dependency("p", "npm", "1.0.2"))[0], Status.NEEDS_REVIEW)
+
+
+class Inventory(unittest.TestCase):
+    def test_lockfile_gives_indirect_versions(self):
+        p = inventory.load_project("shop", ROOT / "vulnerable-shopping-app")
+        found = {(d.name, d.version): d for d in p.dependencies}
+        self.assertTrue(found[("lodash", "4.17.4")].direct)
+        self.assertIn(("qs", "6.5.0"), found)
+        self.assertEqual(p.warnings, [])
+
+    def test_gaps_become_warnings(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "package.json").write_text('{"dependencies":{"p":"^1.0.0"}}')
+            self.assertIn("not visible", inventory.load_project("a", d).warnings[0])
+            Path(d, "package.json").write_text("{broken")
+            self.assertIn("could not be read", inventory.load_project("a", d).warnings[0])
+
+    def test_stale_lockfile_is_not_trusted(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "package.json").write_text('{"dependencies":{"p":"1.0.0"}}')
+            Path(d, "package-lock.json").write_text(json.dumps({"packages": {
+                "": {"dependencies": {"p": "2.0.0"}}, "node_modules/p": {"version": "2.0.0"}}}))
+            p = inventory.load_project("a", d)
+            self.assertEqual([x.version for x in p.dependencies], ["1.0.0"])
+            self.assertIn("out of date", p.warnings[0])
+
+
+class FakeClaude:
+    def __init__(self, *replies):
+        self.replies, self.seen = list(replies), []
+
+    def send(self, system, messages, tools):
+        self.seen.append(json.loads(json.dumps(messages)))
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def call(name, **args):
+    return {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "1", "name": name, "input": args}]}
+
+
+class Agent(unittest.TestCase):
+    LINE = "app.use(bodyParser.json({ limit: '1mb' }));"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        (self.dir / "server.js").write_text(f"// body parser is never urlencoded\n{self.LINE}\n")
+        (self.dir / ".env").write_text("TOKEN=hunter2")
+        self.dep = Dependency("body-parser", "npm", "1.18.0", direct=True)
+
+    def triage(self, *replies):
+        self.client = FakeClaude(*replies)
+        p = project(self.dep, path=self.dir)
+        adv = parse_cve(cve("CVE-2024-45590"))
+        finding = match(adv, p)[0]
+        self.assertTrue(agent.needs_agent(adv, finding))
+        return agent.triage(adv, finding, p, self.client)
+
+    def verdict(self, verdict="not_affected", line=2, quote=LINE, path="server.js", condition="urlencoded is on"):
+        return call("submit_verdict", verdict=verdict, condition=condition, reason="r",
+                    evidence=[{"path": path, "line": line, "quote": quote}])
+
+    def test_verified_proof_is_only_a_proposal(self):
+        f = self.triage(call("search", text="bodyparser"), self.verdict())
+        self.assertEqual(f.status, Status.PROPOSED_SAFE)
+        self.assertIn("server.js:2", self.client.seen[1][2]["content"][0]["content"])
+
+    def test_everything_else_stays_affected(self):
+        text = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "It is safe"}]}
+        cases = {
+            "made up quote": [self.verdict(quote="urlencoded: false")],
+            "wrong line": [self.verdict(line=1)],
+            "comment as proof": [self.verdict(line=1, quote="body parser is never urlencoded")],
+            "tiny quote": [self.verdict(quote="1mb")],
+            "file outside project": [self.verdict(path="../../etc/passwd")],
+            "no condition": [self.verdict(condition="")],
+            "no evidence": [call("submit_verdict", verdict="not_affected", condition="c", reason="r", evidence=[])],
+            "inconclusive": [self.verdict("inconclusive")],
+            "prose only": [text],
+            "refusal": [{"stop_reason": "refusal", "content": []}],
+            "cut off": [{**self.verdict(), "stop_reason": "max_tokens"}],
+            "outage": [FetchError("HTTP 529")],
+            "malformed": [{}],
+            "never finishes": [call("list_files")] * agent.MAX_TURNS,
+        }
+        for name, replies in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.triage(*replies).status, Status.AFFECTED)
+
+    def test_package_used_by_another_package_cannot_be_cleared(self):
+        self.dep.dependents = ["express"]
+        self.assertEqual(self.triage(self.verdict()).status, Status.AFFECTED)
+
+    def test_secrets_and_links_out_are_hidden(self):
+        ws = agent.Workspace(self.dir)
+        (self.dir / "link.txt").symlink_to("/etc/hostname")
+        self.assertEqual(ws.files(), ["server.js"])
+        self.assertNotIn("hunter2", ws.run("search", {"text": "TOKEN"}))
+        with self.assertRaises(ValueError):
+            ws.run("read_file", {"path": ".env"})
+
+
+class Feeds(unittest.TestCase):
+    T0, T1 = datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 2, tzinfo=UTC)
+
+    def test_nvd_reads_every_page(self):
+        pages = [{"totalResults": 2, "vulnerabilities": [{"cve": cve("CVE-2019-10744")}]},
+                 {"totalResults": 2, "vulnerabilities": [{"cve": cve("CVE-2022-29078")}]}]
+        found = NvdFeed(lambda *a: pages.pop(0), lambda s: None).poll(self.T0, self.T1)
+        self.assertEqual([a.id for a in found], ["CVE-2019-10744", "CVE-2022-29078"])
+
+    def test_failure_keeps_checkpoint_and_is_reported(self):
+        def fail(*a):
+            raise FetchError("HTTP 503")
+        store = Store(":memory:")
+        errors = pipeline.poll(store, "r", NvdFeed(fail, lambda s: None), [BlogFeed("sysdig", fetch=fail)])
+        self.assertEqual(len(errors), 2)
+        self.assertIsNone(store.checkpoint("nvd"))
+        self.assertIsNone(store.checkpoint("sysdig"))
+
+    def test_blog_reads_article_only_from_its_own_host(self):
+        when = datetime.now(UTC).strftime("%a, %d %b %Y %H:%M:%S GMT")
+        rss = f"""<rss><channel>
+          <item><title>Package demo-lib compromised</title><link>https://www.sysdig.com/blog/a</link><pubDate>{when}</pubDate></item>
+          <item><title>CVE elsewhere</title><link>https://evil.example/x</link><pubDate>{when}</pubDate></item>
+        </channel></rss>""".encode()
+        asked = []
+
+        def fetch(url):
+            asked.append(url)
+            return rss if url.endswith("rss.xml") else b"<p>demo-lib@1.0.1 steals tokens</p><script>x@9.9.9</script>"
+        posts = BlogFeed("sysdig", fetch=fetch).poll(self.T0, self.T1)
+        self.assertEqual([p.fetched for p in posts], [True, False])
+        self.assertNotIn("https://evil.example/x", asked)
+        adv, _ = extract.extract(posts[0])
+        self.assertEqual([(r.package, r.exact) for r in adv.ranges], [("demo-lib", "1.0.1")])
+        self.assertTrue(adv.unresolved)
+
+    def test_claude_extraction_must_be_in_the_article(self):
+        post = Post("sysdig", "demo-lib compromised", "https://x/y", "", "Version 1.0.1 of demo-lib on npm is malicious.", True)
+        reply = call("report_packages", complete=True, packages=[
+            {"name": "demo-lib", "ecosystem": "npm", "versions": ["1.0.1", "1.0.2"]}])
+        adv, _ = extract.extract(post, FakeClaude(reply))
+        self.assertEqual([r.exact for r in adv.ranges], ["1.0.1"])
+        self.assertTrue(adv.unresolved)
+
+
+class FlagsAndSwitch(unittest.TestCase):
+    def test_fail_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d, "flags.json")
+            self.assertFalse(any(load_flags(f).values()))
+            f.write_text('{"agent": "true", "gitlab_mr": 1, "auto_ticket": true}')
+            self.assertEqual(load_flags(f), {"agent": False, "gitlab_mr": False, "auto_ticket": True})
+            switch = KillSwitch(Path(d, "k.json"))
+            self.assertFalse(switch.is_open())
+            until = switch.allow(1)
+            self.assertTrue(switch.is_open())
+            self.assertFalse(switch.is_open(until + timedelta(seconds=1)))
+            switch.path.write_text("broken")
+            self.assertFalse(switch.is_open())
+            with self.assertRaises(ValueError):
+                switch.allow(10_000)
+
+    def test_shipped_flags_are_off(self):
+        self.assertFalse(any(load_flags(ROOT / "config" / "flags.json").values()))
+
+
+class FakeGitLab(BaseHTTPRequestHandler):
+    def _do(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or "null")
+        path = self.path.split("/projects/")[1]
+        self.server.calls.append((self.command, path, body, self.headers.get("PRIVATE-TOKEN")))
+        if self.command == "GET":
+            out = [i for i in self.server.issues if i["marker"] in self.path]
+        else:
+            out = {"web_url": f"http://gl/{len(self.server.calls)}"}
+            if path.endswith("/issues"):
+                self.server.issues.append({**out, "marker": body["labels"].split(",")[1]})
+                if self.server.on_issue:
+                    self.server.on_issue()
+        data = json.dumps(out).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    do_GET = do_POST = _do
+
+    def log_message(self, *a):
+        pass
+
+
+class Publishing(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.server = HTTPServer(("127.0.0.1", 0), FakeGitLab)
+        self.server.calls, self.server.issues, self.server.on_issue = [], [], None
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.switch = KillSwitch(Path(tmp.name, "k.json"))
+        self.gl = GitLab(f"http://127.0.0.1:{self.server.server_port}", "me/repo", "tok", self.switch)
+        self.store = Store(":memory:")
+        for i in range(7):
+            self.store.save_finding(Finding(f"CVE-{i}", "app", "p", "1", Status.AFFECTED, 1, "r"), "")
+        self.store.save_finding(Finding("CVE-8", "app", "p", "1", Status.PROPOSED_SAFE, 1, "r"), "")
+
+    def writes(self, end):
+        return [c for c in self.server.calls if c[0] == "POST" and c[1].endswith(end)]
+
+    def run_it(self, **flags):
+        return pipeline.publish(self.store, "r1", {"gitlab_mr": False, "auto_ticket": False, **flags}, self.gl)
+
+    def test_flags_off_means_no_calls(self):
+        self.switch.allow(1)
+        self.run_it()
+        self.assertEqual(self.server.calls, [])
+
+    def test_kill_switch_blocks_even_with_flags_on(self):
+        notes = self.run_it(gitlab_mr=True, auto_ticket=True)
+        self.assertIn("STOPPED", notes[0])
+        self.assertEqual(self.server.calls, [])
+
+    def test_merge_request_then_limited_tickets_without_duplicates(self):
+        self.switch.allow(1)
+        self.run_it(gitlab_mr=True, auto_ticket=True)
+        self.assertEqual(self.writes("/merge_requests")[0][1], "me%2Frepo/merge_requests")
+        self.assertEqual(self.writes("/merge_requests")[0][3], "tok")
+        self.assertEqual(len(self.writes("/issues")), 5)
+        self.run_it(gitlab_mr=True, auto_ticket=True)
+        self.assertEqual(len(self.writes("/merge_requests")), 1)
+        self.assertEqual(len(self.writes("/issues")), 7)     # the proposed-safe one never gets a ticket
+        self.assertEqual(self.gl.open_ticket(self.store.findings()[0])[1], False)
+
+    def test_kill_switch_works_in_the_middle_of_a_run(self):
+        self.switch.allow(1)
+        self.server.on_issue = self.switch.stop
+        notes = self.run_it(gitlab_mr=True, auto_ticket=True)
+        self.assertEqual(len(self.writes("/issues")), 1)
+        self.assertIn("STOPPED", notes[-1])
+
+    def test_direct_write_is_blocked(self):
+        with self.assertRaises(WritesStopped):
+            self.gl._write("/issues", {})
+
+
+class EndToEnd(unittest.TestCase):
+    def test_import_run_metrics(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out:
+            base = ["--config", str(ROOT / "config"), "--state", d]
+            main(base + ["import-nvd", *map(str, sorted(NVD.glob("*.json")))])
+            self.assertEqual(main(base + ["run", "--no-poll"]), 0)
+            main(base + ["metrics"])
+            report = next(Path(d, "reports").glob("*.md")).read_text()
+        self.assertIn("| CVE-2019-10744 | vulnerable-shopping-app | lodash | 4.17.4 | CRITICAL | 1 |", report)
+        self.assertIn('"projects": 1', out.getvalue())
+
+    def test_agent_is_not_paid_twice_for_the_same_input(self):
+        store = Store(":memory:")
+        store.save_advisories([parse_cve(cve("CVE-2019-10744"))])
+        projects = [inventory.load_project("shop", ROOT / "vulnerable-shopping-app")]
+        reply = call("submit_verdict", verdict="inconclusive", condition="", reason="", evidence=[])
+        client = FakeClaude(reply)
+        pipeline.evaluate(store, "a", projects, client, True)
+        pipeline.evaluate(store, "b", projects, client, True)
+        self.assertEqual(len(client.seen), 1)
+
+
+class Patcher(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("patcher", ROOT / "pipeline" / "cve_patch_finder.py")
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+        self.mod.time = mock.Mock()
+        out = contextlib.redirect_stdout(io.StringIO())
+        out.__enter__()
+        self.addCleanup(out.__exit__, None, None, None)
+
+    def test_failed_lookup_is_not_clean(self):
+        self.mod.http_get = lambda *a, **k: None
+        version, _, verified = self.mod.smart_version_picker("lodash", "4.17.12", ["4.17.12", "4.17.21"], "4.17.21")
+        self.assertEqual((version, verified), ("4.17.12", False))
+
+    def test_github_query_uses_a_real_filter(self):
+        urls = []
+        self.mod.http_get = lambda url, **k: urls.append(url) or []
+        self.mod.check_github_advisories("lodash", "4.17.4")
+        self.assertIn("affects=lodash", urls[0])
+
+    def test_other_products_are_ignored(self):
+        self.mod.http_get = lambda *a, **k: {"vulnerabilities": [{"cve": cve("CVE-2019-10744")}]}
+        self.assertEqual(self.mod.check_nvd_for_version("lodash", "4.17.21"), [])
+        self.assertEqual(self.mod.check_nvd_for_version("lodash", "4.17.4"), ["CVE-2019-10744"])
+
+    def test_missing_npm_is_a_failure(self):
+        with mock.patch.object(self.mod.subprocess, "run", side_effect=FileNotFoundError("npm")):
+            self.assertFalse(self.mod.run_tests("."))
+
+
+if __name__ == "__main__":
+    unittest.main()
