@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04     # has both Python versions
     strategy:
       matrix:
         python: ["3.9", "3.13"]     # the oldest version we promise, and a recent one
