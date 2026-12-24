@@ -47,11 +47,6 @@ class NvdFeed:
             start = end
         return out
 
-    def by_id(self, cve_id):
-        items = self._get({"cveId": cve_id})["vulnerabilities"]
-        self.sleep(self.delay)
-        return parse_cve(items[0]["cve"]) if items else None
-
 
 def parse_cve(cve):
     text = next((d["value"] for d in cve.get("descriptions", []) if d.get("lang") == "en"), "")

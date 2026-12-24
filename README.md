@@ -12,12 +12,11 @@ Python 3.9+ and no pip packages.
 # Part 1: Advisory pipeline
 
 ```
- GitHub --+
- NVD -----+-> read and extract -> three-tier match -> Claude agent -> report and dashboard
- Sysdig --+                        (all projects)     (if enabled)      |
-                                                                        v
-                                          kill switch -> GitLab merge request
-                                                     -> GitLab issues (off by default)
+ GitHub --+-> three-tier match -> Claude agent -> report and dashboard
+ NVD -----+    (all projects)     (if enabled)      |
+                                                    v
+                      kill switch -> GitLab merge request
+                                  -> GitLab issues (off by default)
 ```
 
 ## Try it in one minute, no keys needed
@@ -54,7 +53,6 @@ It is read only on purpose. Approvals happen in GitLab, where logins and history
 "Not affected" is the dangerous answer, because it hides a real problem. So:
 
 - A version that cannot be parsed or compared gives **needs review**.
-- Blog posts can raise a finding but can never rule one out.
 - NVD records that list only single versions cannot rule other versions out.
 - A failed feed is reported, keeps its old checkpoint, and makes the run exit with code 2.
 - A missing or outdated lockfile is shown in the report as a blind spot.
@@ -117,7 +115,6 @@ With NVD alone, only 40 of the 47 were marked affected.
 
 - **GitHub Advisory Database:** asked about every package you use, so it returns old and new advisories. It uses the real npm and PyPI names. This sends your package names to GitHub, but not your versions or code.
 - **NVD:** new and changed CVEs since the last run. Most new CVEs have not been analysed by NVD yet, so the pipeline then uses the versions stated by the reporter in the same record.
-- **Sysdig:** new blog articles about attacks and vulnerabilities.
 
 When sources disagree about a CVE, "affected" wins and the reason says who disagrees.
 
@@ -126,7 +123,6 @@ When sources disagree about a CVE, "affected" wins and the reason says who disag
 - Snyk also reported 5 issues without a CVE. This pipeline does not list them.
 - If a CVE is not in GitHub's database and NVD uses a different package name, it can be missed. If the description opens with an installed package name, it is listed for a person to read.
 - GitHub allows 60 requests an hour without a token. Set `GITHUB_TOKEN` if you have many projects.
-- Without an API key, blog articles are only searched for CVE IDs and `package@version` text.
 - The agent checks at most 20 findings per run to limit cost. The rest stay affected and are checked on later runs.
 
 ## Tests

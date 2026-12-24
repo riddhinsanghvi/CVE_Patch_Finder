@@ -39,6 +39,6 @@ def render(run_id, findings, projects=(), unread=(), errors=(), waiting=0):
                     out.append(f"- {cell(f.advisory_id)} evidence: {cell(e['path'])} line {e['line']}: {cell(e['quote'])}")
             out.append("")
     if unread:
-        out += ["## Articles and CVEs a person must read", "",
+        out += ["## CVEs a person must read", "",
                 *[f"- {cell(a.title)} ({cell(a.unresolved)}): {cell(a.url)}" for a in unread], ""]
     return "\n".join(out)

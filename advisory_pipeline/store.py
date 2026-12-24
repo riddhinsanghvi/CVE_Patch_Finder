@@ -24,6 +24,8 @@ class Store:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path)
         self.db.executescript(SCHEMA)
+        with self.db:                      # drop records from sources that were removed
+            self.db.execute("DELETE FROM advisories WHERE source NOT IN ('nvd', 'github')")
 
     def log(self, run_id, event, **detail):
         with self.db:

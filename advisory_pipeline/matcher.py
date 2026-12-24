@@ -7,9 +7,8 @@ Tier 3  name      Name matches but the source does not state an ecosystem.
 
 Rule for every tier: "not affected" needs every range to be understood and to
 exclude the dependency. One unknown range makes the result NEEDS_REVIEW.
-Blog posts can raise a finding but can never rule one out, because an article is
-not a complete list of affected versions. The same goes for NVD records that list
-only single versions and no range: those are often just the versions someone tested.
+NVD records that list only single versions and no range cannot rule other versions
+out either: those are often just the versions someone tested.
 """
 import re
 
@@ -57,8 +56,8 @@ def _decide(advisory, project, dep, ranges):
         tier = 2 if known else 3
         shown = dep.declared or "unknown"
 
-    if advisory.source != "github":        # GitHub reviews its version lists, the others are partial
-        unknown = unknown or advisory.source != "nvd" or all(r.exact for r in ranges)
+    if advisory.source != "github":        # GitHub reviews its version lists, NVD may not
+        unknown = unknown or all(r.exact for r in ranges)
     if hit:
         status, reason = Status.AFFECTED, f"{shown} is inside an affected range"
     elif weak:

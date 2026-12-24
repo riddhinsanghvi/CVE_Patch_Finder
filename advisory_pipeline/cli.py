@@ -7,7 +7,6 @@ from pathlib import Path
 
 from . import dashboard
 from .claude import ClaudeClient
-from .feeds.blogs import FEEDS, BlogFeed
 from .feeds.github import GitHubFeed
 from .feeds.nvd import NvdFeed, parse_cve
 from .flags import KillSwitch, load_flags
@@ -67,12 +66,12 @@ def main(argv=None):
     projects = load_projects(Path(args.config) / "projects.json")
     client = ClaudeClient.from_env() if flags["agent"] else None
     errors = [] if args.no_poll else poll(
-        store, run_id, NvdFeed(), [BlogFeed(n) for n in FEEDS], client, args.first_days,
-        GitHubFeed(), projects, say=lambda text: print(text, flush=True))
+        store, run_id, NvdFeed(), GitHubFeed(), projects, args.first_days,
+        say=lambda text: print(text, flush=True))
     waiting_for_agent = evaluate(store, run_id, projects, client, flags["agent"])
     findings = store.findings()
     advisories = [merged(i, g) for i, g in grouped(store.advisories()).items()]
-    unread = [a for a in advisories if a.unresolved and a.source not in ("nvd", "github")] + unanalysed(advisories, projects)
+    unread = unanalysed(advisories, projects)
     waiting = sum(bool(a.unresolved) for a in advisories if a.source == "nvd")
     report = state / "reports" / f"{run_id}.md"
     report.parent.mkdir(parents=True, exist_ok=True)

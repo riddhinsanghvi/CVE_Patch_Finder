@@ -1,4 +1,4 @@
-"""Runs one pass: poll, extract, match, triage, publish."""
+"""Runs one pass: poll, match, triage, publish."""
 import hashlib
 import json
 import re
@@ -6,7 +6,6 @@ from dataclasses import replace
 from datetime import timedelta
 
 from .agent import Workspace, needs_agent, triage
-from .extract import extract, is_advisory
 from .flags import WritesStopped
 from .gitlab import MAX_TICKETS_PER_RUN
 from .http import FetchError
@@ -20,57 +19,27 @@ MAX_AGENT_RUNS = 20                        # limits the Claude cost of one run
 FEED_ERRORS = (FetchError, KeyError, TypeError, ValueError)
 
 
-def poll(store, run_id, nvd, blogs, client=None, first_days=7, github=None, projects=(),
-         say=lambda text: None):
+def poll(store, run_id, nvd, github, projects, first_days=7, say=lambda text: None):
     errors, until = [], now()
 
-    def since(feed):
-        last = store.checkpoint(feed)
-        return last - OVERLAP if last else until - timedelta(days=first_days)
-
-    if github:
-        say("Reading GitHub advisories for your packages...")
-        try:
-            found = github.poll(projects)
-            store.replace_source("github", found)
-            store.log(run_id, "feed", feed="github", read=len(found))
-        except FEED_ERRORS as exc:
-            errors.append(f"github: {exc}")
+    say("Reading GitHub advisories for your packages...")
+    try:
+        found = github.poll(projects)
+        store.replace_source("github", found)
+        store.log(run_id, "feed", feed="github", read=len(found))
+    except FEED_ERRORS as exc:
+        errors.append(f"github: {exc}")
 
     say("Reading NVD. This can take a few minutes...")
     try:
-        found = nvd.poll(since("nvd"), until)
+        last = store.checkpoint("nvd")
+        since = last - OVERLAP if last else until - timedelta(days=first_days)
+        found = nvd.poll(since, until)
         store.save_advisories(found, ("nvd", until.isoformat()))
         store.log(run_id, "feed", feed="nvd", read=len(found))
     except FEED_ERRORS as exc:
         errors.append(f"nvd: {exc}")
 
-    for feed in blogs:
-        say(f"Reading {feed.name}...")
-        try:
-            posts = feed.poll(since(feed.name), until)
-            if feed.gap and store.checkpoint(feed.name):
-                errors.append(f"{feed.name}: older posts may have been missed since the last run")
-            keep, ignored = [], []
-            for post in posts:
-                if store.has(post.url):
-                    continue
-                if post.fetched and not is_advisory(post):
-                    ignored.append(post.title)
-                    continue
-                advisory, cves = extract(post, client)
-                for cve in cves:
-                    if not store.has(cve):
-                        record = nvd.by_id(cve)   # a failure keeps the old checkpoint, so we retry
-                        if record:
-                            keep.append(record)
-                        else:
-                            advisory.unresolved = advisory.unresolved or f"{cve} has no NVD record yet"
-                keep.append(advisory)
-            store.save_advisories(keep, (feed.name, until.isoformat()))
-            store.log(run_id, "feed", feed=feed.name, read=len(posts), ignored=ignored)
-        except FEED_ERRORS as exc:
-            errors.append(f"{feed.name}: {exc}")
     for error in errors:
         store.log(run_id, "error", message=error)
     return errors
@@ -88,8 +57,7 @@ def merged(group_id, group):
     """One advisory for display and for the agent. GitHub's text comes first."""
     group = sorted(group, key=lambda a: a.source != "github")
     first = group[0]
-    title = first.title if first.title.startswith(group_id) or first.source not in ("github", "nvd") \
-        else f"{group_id}: {first.title}"
+    title = first.title if first.title.startswith(group_id) else f"{group_id}: {first.title}"
     return Advisory(group_id, " + ".join(sorted({a.source for a in group})), title, first.url, first.published,
                     "\n\n".join(a.summary for a in group), next((a.severity for a in group if a.severity), ""),
                     [r for a in group for r in a.ranges], any(a.conditional for a in group),

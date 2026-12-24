@@ -10,9 +10,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-from advisory_pipeline import agent, dashboard, extract, inventory, pipeline
+from advisory_pipeline import agent, dashboard, inventory, pipeline
 from advisory_pipeline.cli import main
-from advisory_pipeline.feeds.blogs import BlogFeed, Post
 from advisory_pipeline.feeds.github import GitHubFeed, parse_advisory
 from advisory_pipeline.feeds.nvd import NvdFeed, parse_cve
 from advisory_pipeline.flags import KillSwitch, WritesStopped, load_flags
@@ -126,11 +125,6 @@ class Matching(unittest.TestCase):
             adv = parse_cve({"id": "CVE-1", "affected": [{"affectedData": [{"product": "p", **extra}]}]})
             self.assertEqual(self.status(adv, Dependency("p", "npm", "9.0.0"))[0], Status.NEEDS_REVIEW, extra)
 
-    def test_blog_can_raise_but_never_rule_out(self):
-        adv = advisory(AffectedRange("p", "npm", exact="1.0.1"), source="sysdig")
-        self.assertEqual(self.status(adv, Dependency("p", "npm", "1.0.1"))[0], Status.AFFECTED)
-        self.assertEqual(self.status(adv, Dependency("p", "npm", "1.0.2"))[0], Status.NEEDS_REVIEW)
-
 
 def github(package, ranges, cve_id="CVE-2026-137196", ghsa="GHSA-qxr8-q827-836c", **extra):
     return {"ghsa_id": ghsa, "cve_id": cve_id, "summary": "s", "description": "d", "severity": "medium",
@@ -195,9 +189,9 @@ class GitHubSource(unittest.TestCase):
         store.save_advisories([parse_advisory(github("p", ["< 1"]))])
         nvd = NvdFeed(lambda *a: {"totalResults": 0, "vulnerabilities": []}, lambda s: None)
         p = [project(Dependency("p", "npm", "0.1.0"))]
-        self.assertEqual(pipeline.poll(store, "r", nvd, [], github=GitHubFeed(fail), projects=p), ["github: HTTP 403"])
+        self.assertEqual(pipeline.poll(store, "r", nvd, GitHubFeed(fail), p), ["github: HTTP 403"])
         self.assertEqual(len(store.advisories()), 1)
-        pipeline.poll(store, "r", nvd, [], github=GitHubFeed(lambda *a: ([], None)), projects=p)
+        pipeline.poll(store, "r", nvd, GitHubFeed(lambda *a: ([], None)), p)
         self.assertEqual(store.advisories(), [])
 
 
@@ -318,36 +312,10 @@ class Feeds(unittest.TestCase):
         def fail(*a):
             raise FetchError("HTTP 503")
         store = Store(":memory:")
-        errors = pipeline.poll(store, "r", NvdFeed(fail, lambda s: None), [BlogFeed("sysdig", fetch=fail)])
+        errors = pipeline.poll(store, "r", NvdFeed(fail, lambda s: None), GitHubFeed(fail),
+                               [project(Dependency("p", "npm", "1.0.0"))])
         self.assertEqual(len(errors), 2)
         self.assertIsNone(store.checkpoint("nvd"))
-        self.assertIsNone(store.checkpoint("sysdig"))
-
-    def test_blog_reads_article_only_from_its_own_host(self):
-        when = datetime.now(UTC).strftime("%a, %d %b %Y %H:%M:%S GMT")
-        rss = f"""<rss><channel>
-          <item><title>Package demo-lib compromised</title><link>https://www.sysdig.com/blog/a</link><pubDate>{when}</pubDate></item>
-          <item><title>CVE elsewhere</title><link>https://evil.example/x</link><pubDate>{when}</pubDate></item>
-        </channel></rss>""".encode()
-        asked = []
-
-        def fetch(url):
-            asked.append(url)
-            return rss if url.endswith("rss.xml") else b"<p>demo-lib@1.0.1 steals tokens</p><script>x@9.9.9</script>"
-        posts = BlogFeed("sysdig", fetch=fetch).poll(self.T0, self.T1)
-        self.assertEqual([p.fetched for p in posts], [True, False])
-        self.assertNotIn("https://evil.example/x", asked)
-        adv, _ = extract.extract(posts[0])
-        self.assertEqual([(r.package, r.exact) for r in adv.ranges], [("demo-lib", "1.0.1")])
-        self.assertTrue(adv.unresolved)
-
-    def test_claude_extraction_must_be_in_the_article(self):
-        post = Post("sysdig", "demo-lib compromised", "https://x/y", "", "Version 1.0.1 of demo-lib on npm is malicious.", True)
-        reply = call("report_packages", complete=True, packages=[
-            {"name": "demo-lib", "ecosystem": "npm", "versions": ["1.0.1", "1.0.2"]}])
-        adv, _ = extract.extract(post, FakeClaude(reply))
-        self.assertEqual([r.exact for r in adv.ranges], ["1.0.1"])
-        self.assertTrue(adv.unresolved)
 
 
 class FlagsAndSwitch(unittest.TestCase):

@@ -27,7 +27,7 @@ class AffectedRange:
 @dataclass
 class Advisory:
     id: str
-    source: str                            # nvd | github | sysdig
+    source: str                            # nvd | github
     title: str
     url: str = ""
     published: str = ""
