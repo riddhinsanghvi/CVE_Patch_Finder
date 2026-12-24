@@ -387,31 +387,41 @@ def to_pdf(html):
         filter(None, map(shutil.which, ("google-chrome", "chromium", "chromium-browser", "microsoft-edge"))), None)
     if not browser:
         raise ExportError("a PDF needs Chrome, Edge or Chromium. Download the web page instead and print it to PDF")
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        source, target = Path(tmp, "report.html"), Path(tmp, "report.pdf")
-        source.write_text(html, encoding="utf-8")
+    tmp = tempfile.mkdtemp()
+    try:
+        return _print(browser, html, Path(tmp))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)   # the browser may still hold a file for a moment
+
+
+def _print(browser, html, tmp):
+    source, target = tmp / "report.html", tmp / "report.pdf"
+    source.write_text(html, encoding="utf-8")
+    try:
         process = subprocess.Popen(
             [browser, "--headless", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions",
-             f"--user-data-dir={Path(tmp, 'profile')}", "--no-pdf-header-footer", f"--print-to-pdf={target}", source.as_uri()],
+             f"--user-data-dir={tmp / 'profile'}", "--no-pdf-header-footer", f"--print-to-pdf={target}", source.as_uri()],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:                               # some versions print the file but do not exit, so watch the file
-            deadline = time.monotonic() + 90
-            while time.monotonic() < deadline:
-                ended = process.poll() is not None
-                raw = target.read_bytes() if target.exists() else b""
-                if raw.startswith(b"%PDF") and raw.rstrip().endswith(b"%%EOF"):
-                    return raw
-                if ended:
-                    break
-                time.sleep(0.2)
-        finally:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+    except OSError as exc:
+        raise ExportError("the browser could not be started. Download the web page instead and print it to PDF") from exc
+    try:                                   # some versions print the file but do not exit, so watch the file
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            ended = process.poll() is not None
+            raw = target.read_bytes() if target.exists() else b""
+            if raw.startswith(b"%PDF") and raw.rstrip().endswith(b"%%EOF"):
+                return raw
+            if ended:
+                break
+            time.sleep(0.2)
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
     raise ExportError("the browser could not make the PDF. Download the web page instead and print it to PDF")
 
 

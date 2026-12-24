@@ -8,6 +8,7 @@ import hmac
 import json
 import secrets
 import threading
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -133,6 +134,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(409, json.dumps({"error": str(exc)}))
         except ValueError:
             return self.reply(400, json.dumps({"error": "bad request"}))
+        except Exception:                  # a bug: say so on the page, with the details in the terminal
+            traceback.print_exc()
+            return self.reply(500, json.dumps({"error": "something went wrong, see the terminal for details"}))
         self.reply(200, json.dumps(row))
 
     def log_message(self, *args):

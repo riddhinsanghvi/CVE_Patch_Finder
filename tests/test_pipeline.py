@@ -555,6 +555,11 @@ class Marking(unittest.TestCase):
             self.assertEqual(caught.exception.code, code)
             caught.exception.close()
 
+    def test_a_bug_is_not_reported_as_a_stopped_server(self):
+        with mock.patch("advisory_pipeline.serve.decide", side_effect=RuntimeError("bug")), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.post("false"), 500)
+
     def test_workspace_packages_count_as_direct(self):
         app = self.dir / "mono"
         (app / "app" / "web").mkdir(parents=True)
@@ -674,6 +679,19 @@ class Reports(unittest.TestCase):
                 mock.patch.dict(export.os.environ, {"REPORT_BROWSER": ""}):
             with self.assertRaisesRegex(export.ExportError, "Download the web page"):
                 export.to_pdf("x")
+
+    @unittest.skipIf(export.os.name == "nt", "uses a shell script as the browser")
+    def test_pdf_comes_from_the_browser_even_if_it_does_not_exit(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d, "browser")
+            fake.write_text('#!/bin/sh\nfor a in "$@"; do case "$a" in --print-to-pdf=*) '
+                            'printf "%%PDF-1.7 %%%%EOF" > "${a#*=}";; esac; done\nexec sleep 60\n')
+            fake.chmod(0o755)
+            with mock.patch.dict(export.os.environ, {"REPORT_BROWSER": str(fake)}):
+                self.assertEqual(export.to_pdf("x"), b"%PDF-1.7 %%EOF")
+            with mock.patch.dict(export.os.environ, {"REPORT_BROWSER": str(Path(d, "missing"))}):
+                with self.assertRaises(export.ExportError):
+                    export.to_pdf("x")
 
     def test_new_source_fields_are_read(self):
         adv = parse_advisory(github("p", ["< 1.2.0"], cwes=[{"cwe_id": "CWE-79", "name": "x"}],
