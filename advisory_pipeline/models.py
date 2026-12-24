@@ -8,6 +8,7 @@ class Status(str, Enum):
     NOT_AFFECTED = "not_affected"          # proven by version comparison
     PROPOSED_SAFE = "proposed_safe"        # agent has checked evidence, a human must agree
     NEEDS_REVIEW = "needs_review"          # we do not know, so we say so
+    FALSE_ALARM = "false_alarm"            # needed review, and a person ruled it out
 
 
 @dataclass
@@ -79,6 +80,7 @@ class Finding:
     url: str = ""
     evidence: list = field(default_factory=list)
     source: str = ""
+    decision: dict = None                  # set when a person marked it true or false
 
     @property
     def key(self):

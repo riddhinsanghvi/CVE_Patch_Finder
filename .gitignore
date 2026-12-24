@@ -6,3 +6,4 @@ state/
 *.bak_*
 pipeline/patches/
 pipeline/reports/trivy_report_*
+config/decisions.json

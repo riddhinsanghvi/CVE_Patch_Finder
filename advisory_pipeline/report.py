@@ -3,9 +3,9 @@ from collections import Counter
 
 from .models import Status
 
-ORDER = [Status.AFFECTED, Status.PROPOSED_SAFE, Status.NEEDS_REVIEW]
+ORDER = [Status.AFFECTED, Status.PROPOSED_SAFE, Status.NEEDS_REVIEW, Status.FALSE_ALARM]
 LABEL = {Status.AFFECTED: "Affected", Status.PROPOSED_SAFE: "Proposed safe, human must confirm",
-         Status.NEEDS_REVIEW: "Needs review"}
+         Status.NEEDS_REVIEW: "Needs review", Status.FALSE_ALARM: "False alarm, marked by a person"}
 
 
 def cell(text):

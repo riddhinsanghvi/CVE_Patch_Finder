@@ -4,6 +4,7 @@ const STATUS = {
   affected: ["Affected", "!", "Fix these"],
   proposed_safe: ["Proposed safe", "?", "A person must confirm"],
   needs_review: ["Needs review", "?", "Not enough data to decide"],
+  false_alarm: ["False alarm", "\u00d7", "Marked by a person"],
   not_affected: ["Ruled out", "\u2713", "By version check"],
 };
 const SEVERITY = ["CRITICAL", "HIGH", "MEDIUM", "LOW", ""];
@@ -32,9 +33,53 @@ function matches(f) {
     && (!q || [f.advisory_id, f.title, f.package].some(t => t.toLowerCase().includes(q)));
 }
 
+function decideBox(f) {
+  const undecided = f.status === "needs_review";
+  if (!undecided && !f.decision) return "";
+  const box = el("div", { className: "decide" });
+  if (!data.token) {
+    box.append(el("p", {}, `To ${undecided ? "mark this true or false" : "change this"}, run `, el("code", {}, "python3 -m advisory_pipeline serve"), " in the project folder."));
+    return box;
+  }
+  const problem = el("p", { className: "problem", role: "alert" });
+  const send = async (value, reason) => {
+    for (const b of box.querySelectorAll("button")) b.disabled = true;
+    try {
+      const reply = await fetch("/decide", { method: "POST", headers: { "Content-Type": "application/json", "X-Token": data.token },
+        body: JSON.stringify({ key: f.key, basis: f.basis, value, reason }) });
+      const result = await reply.json();
+      if (!reply.ok) throw new Error(result.error);
+      data.findings[data.findings.findIndex(x => x.key === f.key)] = result;
+      open.delete(f.key);
+      draw();
+      $("saved").textContent = value === "undo" ? `${f.advisory_id} is back in review.`
+        : `${f.advisory_id} for ${f.package} saved as ${value === "true" ? "true. It is now under Affected." : "a false alarm."}`;
+    } catch (e) {
+      problem.textContent = "Not saved: " + (e instanceof TypeError ? "the serve command is not running." : e.message);
+      for (const b of box.querySelectorAll("button")) b.disabled = false;
+    }
+  };
+  if (undecided) {
+    const reason = el("input", { type: "text", maxLength: 500, placeholder: "For example: this is about a different package" });
+    const yes = el("button", { type: "button" }, "True, needs fixing"), no = el("button", { type: "button" }, "False alarm");
+    yes.onclick = () => send("true", reason.value);
+    no.onclick = () => {
+      if (reason.value.trim().length < 5) { problem.textContent = "Write a short reason for a false alarm."; reason.focus(); } else send("false", reason.value);
+    };
+    box.append(el("strong", {}, "Is this a real problem for this project?"),
+      el("label", {}, el("span", { className: "hidden" }, "Reason"), reason), yes, no, problem);
+  } else {
+    const back = el("button", { type: "button" }, "Undo, put it back in review");
+    back.onclick = () => send("undo", "");
+    box.append(back, problem);
+  }
+  return box;
+}
+
 function detail(f) {
   const cell = el("td", { colSpan: 7 }, el("p", {}, el("strong", {}, "Why: "), f.reason),
     el("p", {}, el("strong", {}, "Sources: "), f.source, ...(/^CVE-[\d-]+$/.test(f.advisory_id) ? [". ", link("Open the NVD page", "https://nvd.nist.gov/vuln/detail/" + f.advisory_id)] : [])));
+  cell.append(decideBox(f));
   if (f.evidence.length) {
     cell.append(el("p", {}, el("strong", {}, "Quoted proof. Check that it really blocks the problem:")));
     for (const e of f.evidence)
@@ -58,17 +103,17 @@ function draw() {
   $("count").textContent = `Showing ${list.length} of ${data.findings.length}`;
   const rows = [];
   for (const f of list) {
-    const key = [f.advisory_id, f.project, f.package, f.version].join("|");
-    const button = el("button", { type: "button", "aria-expanded": String(open.has(key)), "aria-label": `Details for ${f.advisory_id}, ${f.package} ${f.version} in ${f.project}` }, open.has(key) ? "Hide" : "Details");
+    const key = f.key, label = f.status === "needs_review" && data.token ? "Mark" : "Details";
+    const button = el("button", { type: "button", "aria-expanded": String(open.has(key)), "aria-label": `${label} for ${f.advisory_id}, ${f.package} ${f.version} in ${f.project}` }, open.has(key) ? "Hide" : label);
     const row = el("tr", {},
-      el("td", { className: "status" }, icon(f.status), STATUS[f.status][0]), el("td", {}, words(f.severity)),
+      el("td", { className: "status" }, icon(f.status), STATUS[f.status][0], f.decision && f.status === "affected" ? el("div", { className: "soft" }, "Marked by a person") : ""), el("td", {}, words(f.severity)),
       el("td", { className: "advisory" }, link(f.title, f.url)), el("td", {}, `${f.package} ${f.version}`),
       el("td", {}, f.project), el("td", {}, String(f.tier)), el("td", {}, button));
     button.onclick = () => {
       const now = !open.has(key);
       now ? open.add(key) : open.delete(key);
       now ? row.after(detail(f)) : row.nextSibling.remove();
-      button.textContent = now ? "Hide" : "Details";
+      button.textContent = now ? "Hide" : label;
       button.setAttribute("aria-expanded", String(now));
     };
     rows.push(row);
@@ -97,5 +142,5 @@ if (data.unread.length || data.waiting) {
 $("projects").append(el("h2", {}, "Projects and blind spots"), el("ul", {}, ...data.projects.map(p =>
   el("li", {}, `${p.name}: ${plural(p.packages, "package")} read. `, p.warnings.length ? "Blind spots: " + p.warnings.join("; ") : "No known blind spots."))));
 const on = Object.keys(data.flags).filter(k => data.flags[k]);
-$("foot").textContent = `During this run: flags on: ${on.join(", ") || "none"}. GitLab writes: ${data.writes_open ? "allowed" : "blocked by the kill switch"}. This page is read only and does not update itself.`;
+$("foot").textContent = `During this run: flags on: ${on.join(", ") || "none"}. GitLab writes: ${data.writes_open ? "allowed" : "blocked by the kill switch"}. ${data.token ? "Your true and false marks are saved on this computer." : "This page is read only."} New advisories appear after the next run.`;
 draw();

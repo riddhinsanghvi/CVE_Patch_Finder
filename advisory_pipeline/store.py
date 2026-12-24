@@ -10,6 +10,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS advisories(id TEXT PRIMARY KEY, source TEXT, first_seen TEXT, data TEXT);
 CREATE TABLE IF NOT EXISTS findings(key TEXT PRIMARY KEY, data TEXT, input_hash TEXT, updated TEXT, sent INTEGER DEFAULT 0, ticket TEXT);
 CREATE TABLE IF NOT EXISTS checkpoints(feed TEXT PRIMARY KEY, until TEXT);
+CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, data TEXT);
 CREATE TABLE IF NOT EXISTS log(at TEXT, run_id TEXT, event TEXT, detail TEXT);
 """
 
@@ -57,6 +58,14 @@ class Store:
     def checkpoint(self, feed):
         row = self.db.execute("SELECT until FROM checkpoints WHERE feed=?", (feed,)).fetchone()
         return datetime.fromisoformat(row[0]) if row else None
+
+    def set_meta(self, name, value):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (name, json.dumps(value)))
+
+    def get_meta(self, name):
+        row = self.db.execute("SELECT data FROM meta WHERE name=?", (name,)).fetchone()
+        return json.loads(row[0]) if row else None
 
     def previous(self, key):
         row = self.db.execute("SELECT data, input_hash FROM findings WHERE key=?", (key,)).fetchone()

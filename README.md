@@ -36,7 +36,21 @@ The example shows the demo app checked against GitHub advisories and NVD records
 
 Every run writes `state/dashboard.html`, a single file that works offline. You can filter findings by status, project and severity, and open each one to see the reason and any proof the agent quoted. Feed errors and blind spots are shown too.
 
-It is read only on purpose. Approvals happen in GitLab, where logins and history already exist.
+### Mark findings true or false
+
+The file is read only. To decide on "needs review" findings, open the same page with buttons:
+
+```
+python -m advisory_pipeline serve
+```
+
+- **True, needs fixing** moves the finding to Affected.
+- **False alarm** moves it out of the way. It needs a short reason.
+- Both can be undone. They are saved in `decisions.json` in your config folder and used in later runs.
+- If the advisory or your installed version changes, the finding goes back to review.
+- Only "needs review" findings can be marked, so a mark can never hide one that the version check calls affected.
+
+The page is only reachable from your own computer. If the decisions file is damaged, no decision is used and the run reports an error.
 
 **Do not publish the dashboard for real projects.** It is a list of their weaknesses.
 

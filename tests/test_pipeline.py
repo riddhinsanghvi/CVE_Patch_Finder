@@ -5,6 +5,8 @@ import json
 import tempfile
 import threading
 import unittest
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -12,6 +14,7 @@ from unittest import mock
 
 from advisory_pipeline import agent, dashboard, inventory, pipeline
 from advisory_pipeline.cli import main
+from advisory_pipeline.decisions import DecisionError, Decisions
 from advisory_pipeline.feeds.github import GitHubFeed, parse_advisory
 from advisory_pipeline.feeds.nvd import NvdFeed, parse_cve
 from advisory_pipeline.flags import KillSwitch, WritesStopped, load_flags
@@ -19,6 +22,7 @@ from advisory_pipeline.gitlab import GitLab
 from advisory_pipeline.http import FetchError
 from advisory_pipeline.matcher import match
 from advisory_pipeline.models import Advisory, AffectedRange, Dependency, Finding, Project, Status
+from advisory_pipeline.serve import Server
 from advisory_pipeline.store import Store
 from advisory_pipeline.versions import declared_interval, in_range, interval_overlap, parse
 
@@ -105,6 +109,12 @@ class Matching(unittest.TestCase):
         found = pipeline.unanalysed([cookie, other], [p])
         self.assertEqual(len(found), 1)
         self.assertIn("You have: cookie 0.3.1", found[0].unresolved)
+
+    def test_passing_mention_is_ignored_when_the_product_is_named(self):
+        p = project(Dependency("typescript", "npm", "6.0.3", direct=True))
+        text = "Effect is a TypeScript framework for JavaScript"
+        self.assertEqual(pipeline.unanalysed([advisory(AffectedRange("effect"), unresolved="x", summary=text)], [p]), [])
+        self.assertEqual(len(pipeline.unanalysed([advisory(unresolved="x", summary=text)], [p])), 1)
 
     def test_reporter_versions_are_used_before_nvd_analysis(self):
         # Real case: the reporter calls the package node-glob, npm calls it glob
@@ -458,11 +468,130 @@ class Dashboard(unittest.TestCase):
         bad = "</script><script>alert(1)</script> %DATA% %JS%"
         adv = advisory(AffectedRange("p", "npm", exact="1.0.0"), summary=bad)
         p = project(Dependency("p", "npm", "1.0.0"))
-        html = dashboard.build("r", datetime.now(UTC), match(adv, p), [adv], [p], errors=[bad])
+        html = dashboard.page(dashboard.collect("r", datetime.now(UTC), match(adv, p), [adv], [p], errors=[bad]))
         self.assertEqual(html.count("</script>"), 2)
         block = html.split('id="data">')[1].split("</script>")[0]
         self.assertEqual(json.loads(block)["findings"][0]["summary"], bad)
         self.assertNotIn("_HASH%", html)
+
+
+class Marking(unittest.TestCase):
+    """The real web server, with the CVE that matched the wrong "send" package."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        app = self.dir / "app"
+        app.mkdir()
+        (app / "requirements.txt").write_text("send==1.2.1\nlodash==1.0.0\n")
+        (self.dir / "projects.json").write_text('{"projects": [{"name": "app", "path": "app"}]}')
+        self.write_cve("< 2.2.6")
+        self.run_pipeline()
+        self.server = Server(self.dir / "state")
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def cli(self, *args):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = main(["--config", str(self.dir), "--state", str(self.dir / "state"), *args])
+        return code, out.getvalue()
+
+    def write_cve(self, versions):
+        path = self.dir / "cve.json"
+        sure = {"id": "CVE-2", "configurations": [{"nodes": [{"cpeMatch": [{
+            "vulnerable": True, "criteria": "cpe:2.3:a:x:lodash:*:*:*:*:*:python:*:*", "versionEndExcluding": "2.0.0"}]}]}]}
+        path.write_text(json.dumps({"vulnerabilities": [{"cve": sure}, {"cve": {"id": "CVE-1", "affected": [
+            {"affectedData": [{"product": "send", "versions": [{"version": versions, "status": "affected"}]}]}]}}]}))
+        self.cli("import-nvd", str(path))
+
+    def run_pipeline(self):
+        code, _ = self.cli("run", "--no-poll")
+        return code, self.rows()
+
+    def rows(self):
+        store = Store(self.dir / "state" / "advisories.db")
+        self.addCleanup(store.db.close)
+        return {f.advisory_id: f for f in store.findings()}
+
+    def page(self):
+        html = urllib.request.urlopen(self.server.url).read().decode()
+        data = json.loads(html.split('id="data">')[1].split("</script>")[0])
+        return {f["advisory_id"]: f for f in data["findings"]}
+
+    def post(self, value, reason="different package", cve_id="CVE-1", headers=None, **body):
+        row = self.page()[cve_id]
+        body = {"key": row["key"], "basis": row["basis"], "value": value, "reason": reason, **body}
+        req = urllib.request.Request(self.server.url + "decide", json.dumps(body).encode(),
+                                     {"X-Token": self.server.token, **(headers or {})})
+        try:
+            return urllib.request.urlopen(req).status
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            return exc.code
+
+    def test_false_alarm_is_remembered_and_can_be_undone(self):
+        self.assertEqual(self.rows()["CVE-1"].status, Status.NEEDS_REVIEW)
+        self.assertEqual(self.post("false"), 200)
+        self.assertEqual(self.rows()["CVE-1"].status, Status.FALSE_ALARM)
+        self.assertEqual(self.run_pipeline()[1]["CVE-1"].status, Status.FALSE_ALARM)
+        self.assertIn("different package", (self.dir / "state" / "dashboard.html").read_text())
+        self.assertNotIn(self.server.token, (self.dir / "state" / "dashboard.html").read_text())
+        self.assertEqual(self.post("undo", ""), 200)
+        self.assertEqual(self.run_pipeline()[1]["CVE-1"].status, Status.NEEDS_REVIEW)
+
+    def test_true_becomes_affected(self):
+        self.assertEqual(self.post("true", ""), 200)
+        self.assertEqual(self.run_pipeline()[1]["CVE-1"].status, Status.AFFECTED)
+
+    def test_survives_deleting_the_state_folder(self):
+        self.post("false")
+        (self.dir / "state" / "advisories.db").unlink()
+        self.write_cve("< 2.2.6")
+        self.assertEqual(self.run_pipeline()[1]["CVE-1"].status, Status.FALSE_ALARM)
+
+    def test_changed_advisory_goes_back_to_review(self):
+        old = self.page()["CVE-1"]["basis"]
+        self.post("false")
+        self.write_cve("< 3.0.0")
+        found = self.run_pipeline()[1]["CVE-1"]
+        self.assertEqual(found.status, Status.NEEDS_REVIEW)
+        self.assertIn("check again", found.reason)
+        self.assertEqual(self.post("false", basis=old), 409)   # a page opened before the change
+
+    def test_cannot_hide_an_affected_finding(self):
+        self.assertEqual(self.post("false", cve_id="CVE-2"), 409)
+        path = self.dir / "decisions.json"
+        self.post("false")
+        data = json.loads(path.read_text())
+        entry = next(iter(data["decisions"].values()))
+        data["decisions"][self.rows()["CVE-2"].key] = {**entry, "basis": self.page()["CVE-2"]["basis"]}
+        path.write_text(json.dumps(data))
+        self.assertEqual(self.run_pipeline()[1]["CVE-2"].status, Status.AFFECTED)
+
+    def test_damaged_file_is_reported_and_kept(self):
+        self.post("false")
+        path = self.dir / "decisions.json"
+        path.write_text("{broken")
+        code, rows = self.run_pipeline()
+        self.assertEqual((code, rows["CVE-1"].status), (2, Status.NEEDS_REVIEW))
+        self.assertEqual(self.post("false"), 409)
+        self.assertEqual(path.read_text(), "{broken")
+        with self.assertRaises(DecisionError):
+            Decisions(path)
+
+    def test_other_sites_and_bad_requests_are_refused(self):
+        for headers in ({"X-Token": "wrong"}, {"Origin": "https://evil.example"}, {"Host": "evil.example"}):
+            self.assertEqual(self.post("false", headers=headers), 403, headers)
+        self.assertEqual(self.post("false", reason=""), 409)
+        self.assertEqual(self.post("maybe"), 409)
+        self.assertEqual(self.post("false", key=5), 400)
+        self.assertEqual(self.post("false", reason="x" * 20000), 400)
+        req = urllib.request.Request(self.server.url, headers={"Host": "evil.example"})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(req)
+        caught.exception.close()
+        self.assertEqual(self.rows()["CVE-1"].status, Status.NEEDS_REVIEW)
 
 
 class Patcher(unittest.TestCase):

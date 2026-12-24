@@ -1,5 +1,5 @@
 :root { color-scheme: light dark; --page:#f6f6f6; --card:#fff; --ink:#191919; --soft:#5c5c5c; --line:#e0e0e0; --link:#1756b8;
-  --affected:#dc3c3d; --proposed_safe:#f18a59; --needs_review:#fbb315; --not_affected:#0aac23; }
+  --affected:#dc3c3d; --proposed_safe:#f18a59; --needs_review:#fbb315; --not_affected:#0aac23; --false_alarm:#9a9a9a; }
 @media (prefers-color-scheme: dark) { :root { --page:#101010; --card:#191919; --ink:#efefef; --soft:#a6a6a6; --line:#303030; --link:#8db8ff; } }
 * { box-sizing:border-box; }
 body { margin:0; background:var(--page); color:var(--ink); font:15px/1.5 system-ui, sans-serif; }
@@ -14,7 +14,7 @@ header p, footer, .soft { color:var(--soft); }
 #alerts .alert { background:var(--card); border:1px solid var(--affected); border-radius:8px; padding:12px 16px; margin-bottom:8px; }
 ul { margin:4px 0; padding-left:20px; }
 li { overflow-wrap:anywhere; }
-#tiles { display:grid; grid-template-columns:repeat(4, 1fr); gap:12px; }
+#tiles { display:grid; grid-template-columns:repeat(5, 1fr); gap:12px; }
 .tile { display:block; text-align:left; font:inherit; color:inherit; background:var(--card); border:1px solid var(--line); border-radius:8px; padding:14px 16px; cursor:pointer; }
 .tile[aria-pressed="true"] { border-color:var(--ink); box-shadow:0 0 0 1px var(--ink); }
 .tile[aria-pressed="false"] { color:var(--soft); }
@@ -25,6 +25,12 @@ li { overflow-wrap:anywhere; }
 .icon.affected { background:var(--affected); color:#fff; border-radius:4px; }
 .icon.proposed_safe { background:var(--proposed_safe); }
 .icon.needs_review { background:var(--needs_review); }
+.icon.false_alarm { background:var(--false_alarm); }
+.decide { border:1px solid var(--line); border-radius:8px; background:var(--card); padding:12px 14px; margin:10px 0; max-width:720px; }
+.decide input { width:100%; margin:6px 0 10px; }
+.decide button { margin-right:8px; }
+.decide .problem { color:var(--ink); font-weight:600; }
+.decide .problem:empty { display:none; }
 .icon.not_affected { background:var(--not_affected); }
 #filters { display:flex; flex-wrap:wrap; gap:10px 16px; align-items:center; margin-bottom:10px; }
 #filters label { color:var(--soft); }

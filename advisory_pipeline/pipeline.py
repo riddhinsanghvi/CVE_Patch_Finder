@@ -81,7 +81,8 @@ def unanalysed(advisories, projects):
             continue                       # the last case is already in the findings table
         opens_with = (a.summary.split() or [""])[0].lower().strip(",:.")
         named = {opens_with} & set(installed)
-        if context.search(a.summary):
+        # A mention in the text only counts when the reporter does not name the product
+        if not a.ranges and context.search(a.summary):
             named |= {n for n in direct if re.search(rf"(?<![\w.-]){re.escape(n)}(?![\w-])", a.summary, re.I)}
         if named:
             have = "; ".join(f"{n} {', '.join(sorted(installed[n]))}" for n in sorted(named))
@@ -98,7 +99,7 @@ def _fingerprint(advisory, finding, project):
     return h.hexdigest()
 
 
-def evaluate(store, run_id, projects, client=None, use_agent=False):
+def evaluate(store, run_id, projects, client=None, use_agent=False, decisions=None):
     """Re-checks every stored advisory, because the projects may have changed."""
     keys, agent_runs, waiting = set(), 0, 0
     for group_id, group in grouped(store.advisories()).items():
@@ -124,6 +125,8 @@ def evaluate(store, run_id, projects, client=None, use_agent=False):
                         store.log(run_id, "agent", key=finding.key, status=finding.status.value, reason=finding.reason)
                         if "agent failed" in finding.reason:
                             digest = ""    # try again next run
+                if decisions:
+                    decisions.apply(advisory, finding)
                 store.save_finding(finding, digest)
     gone = store.prune(keys)
     store.log(run_id, "evaluated", projects=len(projects), findings=len(keys), removed=gone)

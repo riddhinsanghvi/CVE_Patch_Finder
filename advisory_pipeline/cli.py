@@ -1,6 +1,7 @@
 """Command line. Run `python -m advisory_pipeline --help`."""
 import argparse
 import json
+import webbrowser
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -9,12 +10,14 @@ from . import dashboard
 from .claude import ClaudeClient
 from .feeds.github import GitHubFeed
 from .feeds.nvd import NvdFeed, parse_cve
+from .decisions import FILE, DecisionError, Decisions
 from .flags import KillSwitch, load_flags
 from .gitlab import GitLab
 from .inventory import load_projects
 from .models import Status
 from .pipeline import evaluate, grouped, merged, poll, publish, unanalysed
 from .report import render
+from .serve import Server
 from .store import Store, now
 
 
@@ -31,6 +34,9 @@ def main(argv=None):
     allow = sub.add_parser("allow-writes", help="turn the kill switch off for a limited time")
     allow.add_argument("--hours", type=float, required=True)
     sub.add_parser("stop-writes", help="kill switch: block all GitLab writes now")
+    web = sub.add_parser("serve", help="open the dashboard with True and False buttons, on this computer only")
+    web.add_argument("--port", type=int, default=8765)
+    web.add_argument("--no-open", action="store_true", help="do not open the browser")
     sub.add_parser("metrics", help="real numbers from this database")
     args = p.parse_args(argv)
 
@@ -62,13 +68,37 @@ def main(argv=None):
         print(json.dumps(metrics(store), indent=2))
         return 0
 
+    if args.command == "serve":
+        if not store.get_meta("dashboard"):
+            p.error("there are no results yet, use the run command first")
+        try:
+            server = Server(state, args.port)
+        except OSError:
+            p.error(f"port {args.port} is in use, try --port {args.port + 1}")
+        print(f"Dashboard: {server.url}\nDecisions: {store.get_meta('decisions_path')}\nPress Control+C to stop.", flush=True)
+        if not args.no_open:
+            webbrowser.open(server.url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\nStopped.")
+        finally:
+            server.server_close()
+        return 0
+
     flags = load_flags(Path(args.config) / "flags.json")
     projects = load_projects(Path(args.config) / "projects.json")
     client = ClaudeClient.from_env() if flags["agent"] else None
     errors = [] if args.no_poll else poll(
         store, run_id, NvdFeed(), GitHubFeed(), projects, args.first_days,
         say=lambda text: print(text, flush=True))
-    waiting_for_agent = evaluate(store, run_id, projects, client, flags["agent"])
+    decisions_path = Path(args.config).resolve() / FILE
+    try:
+        decisions = Decisions(decisions_path)
+    except DecisionError as exc:           # everything goes back to review, nothing is hidden
+        decisions = None
+        errors.append(str(exc))
+    waiting_for_agent = evaluate(store, run_id, projects, client, flags["agent"], decisions)
     findings = store.findings()
     advisories = [merged(i, g) for i, g in grouped(store.advisories()).items()]
     unread = unanalysed(advisories, projects)
@@ -78,13 +108,18 @@ def main(argv=None):
     report.write_text(render(run_id, findings, projects, unread, errors, waiting), encoding="utf-8")
 
     page = state / "dashboard.html"
-    page.write_text(dashboard.build(run_id, now(), findings, advisories, projects, unread, errors, waiting,
-                                    flags, switch.is_open()), encoding="utf-8")
+    data = dashboard.collect(run_id, now(), findings, advisories, projects, unread, errors, waiting,
+                             flags, switch.is_open())
+    store.set_meta("dashboard", {**data, "findings": []})
+    store.set_meta("decisions_path", str(decisions_path))
+    page.write_text(dashboard.page(data), encoding="utf-8")
 
     counts = Counter(f.status.value for f in findings)
     print("Results: " + ", ".join(f"{s.value} {counts[s.value]}" for s in Status))
     print(f"Report:  {report}")
     print(f"Browser: {page}")
+    if counts[Status.NEEDS_REVIEW.value]:
+        print("Review:  use the serve command to mark findings true or false")
     if flags["agent"] and client is None:
         print("Agent:   flag is on but ANTHROPIC_API_KEY is not set, version results kept as they are")
     if waiting_for_agent:
