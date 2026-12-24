@@ -1,5 +1,6 @@
 """NVD CVE API 2.0 client and parser."""
 import os
+import re
 import time
 from datetime import timedelta
 from urllib.parse import urlencode
@@ -71,8 +72,60 @@ def parse_cve(cve):
                         advisory.ranges.append(rng)
                         advisory.conditional |= combined
     if not advisory.ranges and not cve.get("configurations"):
-        advisory.unresolved = "NVD has not published affected versions yet"
+        # NVD has not analysed it, but the reporter (for example GitHub) may state versions
+        advisory.ranges, stated = _reported(cve.get("affected", []))
+        advisory.unresolved = "NVD has not analysed this yet. " + (
+            f"The reporter says affected: {'; '.join(stated)[:300]}" if stated
+            else "No affected versions are stated")
     return advisory
+
+
+def _reported(affected):
+    """Reads the reporter's own version data. Unknown formats become unparseable
+    ranges, so they can never rule a project out."""
+    ranges, stated = [], []
+    for product in (p for a in affected for p in a.get("affectedData", [])):
+        name = product.get("packageName") or product.get("product") or ""
+        registry = product.get("collectionURL", "").lower()
+        ecosystem = "npm" if "npmjs" in registry else "pypi" if "pypi" in registry else ""
+        if not name:
+            continue
+        # "affected by default" means versions outside the list may be affected too
+        if product.get("defaultStatus") == "affected" or not product.get("versions"):
+            ranges.append(AffectedRange(name, ecosystem, parseable=False))
+        for v in product.get("versions", []):
+            if v.get("status") == "unaffected":
+                continue
+            text = str(v.get("version", ""))
+            limit = v.get("lessThan") or v.get("lessThanOrEqual")
+            stated.append(f"{name} {text}" + (f" up to {limit}" if limit else ""))
+            ranges.append(_reported_range(name, ecosystem, text, v))
+    return ranges, stated
+
+
+def _reported_range(name, ecosystem, text, v):
+    rng = AffectedRange(name, ecosystem)
+    limit = v.get("lessThan") or v.get("lessThanOrEqual")
+    if v.get("status") != "affected" or v.get("changes"):
+        rng.parseable = False
+    elif limit:
+        rng.start = "" if text in ("", "0", "*", "unspecified") else text
+        rng.end, rng.end_inclusive = limit, not v.get("lessThan")
+        rng.parseable = "*" not in limit
+    else:
+        for part in text.split(","):
+            m = re.fullmatch(r"\s*(>=|<=|<|>|=)?\s*(v?\d[\w.+-]*)\s*", part)
+            if not m:
+                rng.parseable = False
+            elif m.group(1) in (">", ">="):
+                rng.start, rng.start_inclusive = m.group(2), m.group(1) == ">="
+            elif m.group(1) in ("<", "<="):
+                rng.end, rng.end_inclusive = m.group(2), m.group(1) == "<="
+            else:
+                rng.exact = m.group(2)
+        if rng.exact and (rng.start or rng.end):
+            rng.parseable = False
+    return rng
 
 
 def _range(m):

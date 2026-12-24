@@ -54,8 +54,7 @@ def _decide(advisory, project, dep, ranges):
         tier = 2 if known else 3
         shown = dep.declared or "unknown"
 
-    unknown = unknown or advisory.source != "nvd" or bool(advisory.unresolved) \
-        or all(r.exact for r in ranges)
+    unknown = unknown or advisory.source != "nvd" or all(r.exact for r in ranges)
     if hit:
         status, reason = Status.AFFECTED, f"{shown} is inside an affected range"
     elif weak:

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+from dataclasses import replace
 from datetime import timedelta
 
 from .agent import Workspace, needs_agent, triage
@@ -9,7 +10,7 @@ from .extract import extract, is_advisory
 from .flags import WritesStopped
 from .gitlab import MAX_TICKETS_PER_RUN
 from .http import FetchError
-from .matcher import match
+from .matcher import match, normalise
 from .models import Status
 from .report import render
 from .store import now
@@ -63,22 +64,27 @@ def poll(store, run_id, nvd, blogs, client=None, first_days=7):
 
 
 def unanalysed(advisories, projects):
-    """NVD records with no version data that seem to name an installed package.
+    """NVD records that could not be matched but seem to name an installed package.
 
     Indirect packages often have everyday names (debug, send), so those only count
     when the record opens with the name, as in "cookie is a basic HTTP cookie parser"."""
     deps = [d for p in projects for d in p.dependencies]
-    names = {d.name for d in deps if d.direct}
-    installed = {d.name.lower() for d in deps}
+    direct = {d.name.lower() for d in deps if d.direct}
+    installed, exact = {}, {normalise(d.name) for d in deps}
+    for d in deps:
+        installed.setdefault(d.name.lower(), set()).add(d.version or d.declared or "unknown")
     context = re.compile(r"\b(npm|node(\.js)?|javascript|pypi|python|package|library|module)\b", re.I)
     out = []
     for a in advisories:
-        if a.source != "nvd" or not a.unresolved:
-            continue
+        if a.source != "nvd" or not a.unresolved or any(normalise(r.package) in exact for r in a.ranges):
+            continue                       # the last case is already in the findings table
         opens_with = (a.summary.split() or [""])[0].lower().strip(",:.")
-        if opens_with in installed or (context.search(a.summary) and any(
-                re.search(rf"(?<![\w.-]){re.escape(n)}(?![\w-])", a.summary, re.I) for n in names)):
-            out.append(a)
+        named = {opens_with} & set(installed)
+        if context.search(a.summary):
+            named |= {n for n in direct if re.search(rf"(?<![\w.-]){re.escape(n)}(?![\w-])", a.summary, re.I)}
+        if named:
+            have = "; ".join(f"{n} {', '.join(sorted(installed[n]))}" for n in sorted(named))
+            out.append(replace(a, unresolved=f"{a.unresolved}. You have: {have}"))
     return out
 
 

@@ -102,7 +102,28 @@ class Matching(unittest.TestCase):
         cookie = advisory(unresolved="x", summary="cookie is a basic HTTP cookie parser")
         other = advisory(unresolved="x", summary="A router sends a cookie")
         p = project(Dependency("cookie", "npm", "0.3.1"))
-        self.assertEqual(pipeline.unanalysed([cookie, other], [p]), [cookie])
+        found = pipeline.unanalysed([cookie, other], [p])
+        self.assertEqual(len(found), 1)
+        self.assertIn("You have: cookie 0.3.1", found[0].unresolved)
+
+    def test_reporter_versions_are_used_before_nvd_analysis(self):
+        # Real case: the reporter calls the package node-glob, npm calls it glob
+        adv = parse_cve(cve("CVE-2026-137196"))
+        self.assertIn("node-glob >= 13.0.5, < 14.0.6", adv.unresolved)
+        p = project(Dependency("glob", "npm", "7.2.3"))
+        self.assertEqual(match(adv, p), [])
+        self.assertIn("You have: glob 7.2.3", pipeline.unanalysed([adv], [p])[0].unresolved)
+        # With the same name it is matched, and the name tier never says affected
+        for version, want in (("7.2.3", Status.NOT_AFFECTED), ("13.0.5", Status.NEEDS_REVIEW), ("14.0.6", Status.NOT_AFFECTED)):
+            self.assertEqual(self.status(adv, Dependency("node-glob", "npm", version)), (want, 3))
+
+    def test_unclear_reporter_versions_never_rule_out(self):
+        for extra in ({"versions": [{"version": "all", "status": "affected"}]}, {"versions": []},
+                      {"versions": [{"version": "1.0", "status": "unknown"}]},
+                      {"defaultStatus": "affected", "versions": [{"version": "2.0", "status": "unaffected"}]},
+                      {"versions": [{"version": "1.0", "lessThan": "1.*", "status": "affected"}]}):
+            adv = parse_cve({"id": "CVE-1", "affected": [{"affectedData": [{"product": "p", **extra}]}]})
+            self.assertEqual(self.status(adv, Dependency("p", "npm", "9.0.0"))[0], Status.NEEDS_REVIEW, extra)
 
     def test_blog_can_raise_but_never_rule_out(self):
         adv = advisory(AffectedRange("p", "npm", exact="1.0.1"), source="stepsecurity")

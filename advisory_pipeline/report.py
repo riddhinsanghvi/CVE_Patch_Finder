@@ -18,8 +18,8 @@ def render(run_id, findings, projects=(), unread=(), errors=(), waiting=0):
     out += [f"- {LABEL[s]}: {counts[s]}" for s in ORDER]
     out += [f"- Ruled out by version: {counts[Status.NOT_AFFECTED]}", ""]
     if waiting:
-        out += [f"NVD has not published affected versions for {waiting} stored CVE(s). Those that seem to "
-                "name an installed package are listed at the end. The rest are not checked.", ""]
+        out += [f"NVD has not analysed {waiting} stored CVE(s) yet. They are checked with the reporter's own "
+                "version data where it exists. Those that only seem to name an installed package are at the end.", ""]
     if errors:
         out += ["## Feed errors (results may be missing)", "", *[f"- {cell(e)}" for e in errors], ""]
     warnings = [(p.name, w) for p in projects for w in p.warnings]

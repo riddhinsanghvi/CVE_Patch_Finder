@@ -33,7 +33,7 @@ Open `state/dashboard.html` in a browser to see the results. A Markdown report i
 
 ![Dashboard showing findings for the demo app](docs/dashboard.png)
 
-The example shows the demo app checked against the 44 CVEs in its Snyk report.
+The example shows the demo app checked against the 44 CVEs in its Snyk report and one recent CVE.
 
 Every run writes `state/dashboard.html`, a single file that works offline. You can filter findings by status, project and severity, and open each one to see the reason and any proof the agent quoted. Feed errors and blind spots are shown too.
 
@@ -106,16 +106,16 @@ Checked against the Snyk report in this repo with `scripts/compare_with_snyk.py`
 | Result | Count |
 |---|---|
 | Affected, same as Snyk | 40 |
-| Needs review | 1 |
-| Listed for a person to read (NVD has no version data) | 4 |
+| Needs review | 5 |
 | Different answer | 2 |
 
 The two differences come from NVD's data. For CVE-2020-28168, NVD starts the affected range at axios 0.19.0. For CVE-2019-16772, NVD names a different package, `serialize-to-js`.
 
 ## Known limits
 
-- NVD is the only source of version ranges, so its gaps and mistakes carry over. Snyk also reported 5 issues that have no CVE, which this pipeline cannot see.
-- NVD and package names do not always match, so some CVEs can be missed.
+- Most new CVEs have not been analysed by NVD yet. For those, the pipeline uses the version data that the reporter (for example GitHub) put in the same record. It rarely names the ecosystem, so these usually match at tier 3.
+- All version ranges come from NVD records, so their gaps and mistakes carry over. Snyk also reported 5 issues that have no CVE, which this pipeline cannot see.
+- Advisory and package names do not always match (`node-glob` is `glob` on npm), so some CVEs can be missed. If the description opens with an installed package name, the CVE is listed for a person to read.
 - The first run looks back 7 days (`--first-days`). Older CVEs need `import-nvd`.
 - Without an API key, blog articles are only searched for CVE IDs and `package@version` text.
 

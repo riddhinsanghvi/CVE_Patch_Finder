@@ -90,7 +90,7 @@ $("meta").textContent = `Run ${data.run_id}, ${new Date(data.created).toLocaleSt
 if (data.errors.length) $("alerts").append(el("div", { className: "alert" }, el("h2", {}, "Feed errors: results may be missing"), el("ul", {}, ...data.errors.map(e => el("li", {}, e)))));
 if (data.unread.length || data.waiting) {
   $("unread").append(el("h2", {}, "A person must read these"),
-    ...(data.waiting ? [el("p", { className: "soft" }, `NVD has not published affected versions for ${plural(data.waiting, "stored CVE")}. Only those that seem to name an installed package are listed.`)] : []),
+    ...(data.waiting ? [el("p", { className: "soft" }, `NVD has not analysed ${plural(data.waiting, "stored CVE")} yet. They are checked with the reporter's own version data where it exists. This list shows those that only seem to name an installed package.`)] : []),
     el("ul", {}, ...data.unread.map(u => el("li", {}, link(u.title, u.url), ` (${u.source}): ${u.why}`))));
 }
 $("projects").append(el("h2", {}, "Projects and blind spots"), el("ul", {}, ...data.projects.map(p =>
