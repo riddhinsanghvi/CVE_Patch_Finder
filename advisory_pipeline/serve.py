@@ -2,7 +2,7 @@
 
 Only reachable from this computer. Other websites open in the same browser cannot use
 it: the Host header must be the local address, and saving needs a random token that
-only this page contains. It can save review decisions and nothing else.
+only this page contains. It can save review decisions and make reports, and nothing else.
 """
 import hmac
 import json
@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import dashboard
 from .decisions import DecisionError, Decisions, basis, undo
+from .export import ExportError, Report, export
 from .models import Status
 from .pipeline import grouped, merged
 from .store import Store, now
@@ -69,13 +70,27 @@ def decide(state, body):
         store.db.close()
 
 
+def make_report(state, project, kind, prepared_by):
+    store = Store(Path(state) / "advisories.db")
+    try:
+        context = store.get_meta("dashboard")
+        if not context:
+            raise ExportError("there are no results yet, use the run command first")
+        advisories = [merged(i, g) for i, g in grouped(store.advisories()).items()]
+        return export(Report(context, store.findings(), advisories, project, prepared_by), kind)
+    finally:
+        store.db.close()
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 30
 
-    def reply(self, code, body, kind="application/json"):
-        raw = body.encode()
+    def reply(self, code, body, kind="application/json", filename=""):
+        raw = body if isinstance(body, bytes) else body.encode()
         self.send_response(code)
-        for name, value in (("Content-Type", f"{kind}; charset=utf-8"), ("Content-Length", str(len(raw))),
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        for name, value in (("Content-Type", kind if kind == "application/pdf" else f"{kind}; charset=utf-8"), ("Content-Length", str(len(raw))),
                             ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
                             ("Content-Security-Policy", "frame-ancestors 'none'"),
                             ("Cross-Origin-Resource-Policy", "same-origin")):
@@ -102,15 +117,19 @@ class Handler(BaseHTTPRequestHandler):
         if (self.headers.get("Host") != self.server.host or origin not in (None, f"http://{self.server.host}")
                 or not hmac.compare_digest(token, self.server.token.encode())):
             return self.reply(403, json.dumps({"error": "refused, reload the page"}))
-        if self.path != "/decide" or not length.isdigit() or int(length) > MAX_BODY:
+        if self.path not in ("/decide", "/report") or not length.isdigit() or int(length) > MAX_BODY:
             return self.reply(400, json.dumps({"error": "bad request"}))
         try:
             body = json.loads(self.rfile.read(int(length)))
-            if not isinstance(body, dict) or not all(isinstance(body.get(k), str) for k in ("key", "basis", "value", "reason")):
+            wanted = ("key", "basis", "value", "reason") if self.path == "/decide" else ("project", "format", "prepared_by")
+            if not isinstance(body, dict) or not all(isinstance(body.get(k), str) for k in wanted):
                 raise ValueError
+            if self.path == "/report":
+                name, kind, raw = make_report(self.server.state, body["project"], body["format"], body["prepared_by"])
+                return self.reply(200, raw, kind, name)
             with self.server.lock:
                 row = decide(self.server.state, body)
-        except DecisionError as exc:
+        except (DecisionError, ExportError) as exc:
             return self.reply(409, json.dumps({"error": str(exc)}))
         except ValueError:
             return self.reply(400, json.dumps({"error": "bad request"}))

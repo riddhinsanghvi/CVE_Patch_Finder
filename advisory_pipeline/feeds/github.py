@@ -61,4 +61,13 @@ def parse_advisory(item):
         if package["ecosystem"] in names:
             adv.ranges.append(parse_range(package["name"], names[package["ecosystem"]],
                                           v.get("vulnerable_version_range") or ""))
+            fixed = v.get("first_patched_version") or ""
+            adv.ranges[-1].fixed = fixed.get("identifier", "") if isinstance(fixed, dict) else str(fixed)
+    scores = item.get("cvss_severities") or {}
+    for score in (scores.get("cvss_v4"), scores.get("cvss_v3"), item.get("cvss")):
+        if score and score.get("score") and score.get("vector_string"):
+            adv.cvss_score, adv.cvss_vector = float(score["score"]), score["vector_string"]
+            break
+    adv.cwes = [c["cwe_id"] for c in item.get("cwes") or [] if c.get("cwe_id")]
+    adv.references = [r for r in item.get("references") or [] if isinstance(r, str)][:10]
     return adv

@@ -60,6 +60,23 @@ def _load_npm(project, path):
     if packages and stale:
         project.warnings.append("package-lock.json is out of date for: " + ", ".join(sorted(stale)))
 
+    # npm workspaces: one lockfile at the top covers several apps inside the project
+    apps = {k: {**m.get("devDependencies", {}), **m.get("dependencies", {})}
+            for k, m in packages.items() if k and "node_modules/" not in k}
+    for app, wanted in apps.items():
+        file = path / app / "package.json"
+        if file.exists():
+            m = json.loads(file.read_text(encoding="utf-8"))
+            now = {**m.get("devDependencies", {}), **m.get("dependencies", {})}
+            changed = sorted(n for n in {**now, **wanted} if now.get(n) != wanted.get(n))
+            if changed:
+                project.warnings.append(f"package-lock.json is out of date for {app}: " + ", ".join(changed))
+
+    def is_direct(key, name):
+        if key == f"node_modules/{name}":
+            return name in declared or any(name in wanted for wanted in apps.values())
+        return any(key == f"{app}/node_modules/{name}" and name in wanted for app, wanted in apps.items())
+
     dependents = {}
     for key, meta in packages.items():
         if key:
@@ -80,8 +97,8 @@ def _load_npm(project, path):
             continue
         seen.add(item)
         project.dependencies.append(Dependency(
-            name, "npm", version=item[1], direct=name in declared and top_level,
-            dependents=sorted(dependents.get(name, ()))))
+            name, "npm", version=item[1], direct=is_direct(key, name),
+            dependents=sorted(dependents.get(name, ())), dev=bool(meta.get("dev"))))
 
     for name, spec in declared.items():
         if name in stale:

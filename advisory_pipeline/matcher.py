@@ -69,7 +69,8 @@ def _decide(advisory, project, dep, ranges):
     else:
         status, reason = Status.NOT_AFFECTED, f"{shown} is outside every affected range"
     return Finding(advisory.id, project.name, dep.name, shown, status, tier, reason,
-                   advisory.severity, advisory.url, source=advisory.source)
+                   advisory.severity, advisory.url, source=advisory.source, ecosystem=dep.ecosystem, direct=dep.direct,
+                   dev=dep.dev, via=dep.dependents)
 
 
 def combine(findings):

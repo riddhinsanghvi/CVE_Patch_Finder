@@ -11,13 +11,14 @@ from .claude import ClaudeClient
 from .feeds.github import GitHubFeed
 from .feeds.nvd import NvdFeed, parse_cve
 from .decisions import FILE, DecisionError, Decisions
+from .export import FORMATS, ExportError
 from .flags import KillSwitch, load_flags
 from .gitlab import GitLab
 from .inventory import load_projects
 from .models import Status
 from .pipeline import evaluate, grouped, merged, poll, publish, unanalysed
 from .report import render
-from .serve import Server
+from .serve import Server, make_report
 from .store import Store, now
 
 
@@ -37,6 +38,11 @@ def main(argv=None):
     web = sub.add_parser("serve", help="open the dashboard with True and False buttons, on this computer only")
     web.add_argument("--port", type=int, default=8765)
     web.add_argument("--no-open", action="store_true", help="do not open the browser")
+    doc = sub.add_parser("report", help="save a vulnerability assessment report from the last run")
+    doc.add_argument("--project", default="", help="one project, or all if left out")
+    doc.add_argument("--format", choices=list(FORMATS), default="pdf")
+    doc.add_argument("--prepared-by", default="", help="name to show on the report")
+    doc.add_argument("--out", help="folder to save in, normally the reports folder in the state folder")
     sub.add_parser("metrics", help="real numbers from this database")
     args = p.parse_args(argv)
 
@@ -66,6 +72,17 @@ def main(argv=None):
         return 0
     if args.command == "metrics":
         print(json.dumps(metrics(store), indent=2))
+        return 0
+
+    if args.command == "report":
+        try:
+            name, _, raw = make_report(state, args.project, args.format, args.prepared_by)
+        except ExportError as exc:
+            p.error(str(exc))
+        folder = Path(args.out) if args.out else state / "reports"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_bytes(raw)
+        print(f"Saved: {folder / name}")
         return 0
 
     if args.command == "serve":

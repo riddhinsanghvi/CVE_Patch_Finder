@@ -52,7 +52,23 @@ python -m advisory_pipeline serve
 
 The page is only reachable from your own computer. If the decisions file is damaged, no decision is used and the run reports an error.
 
-**Do not publish the dashboard for real projects.** It is a list of their weaknesses.
+### Download a report
+
+The dashboard opened with `serve` has a "Download report" section. It uses the Project filter. The same reports can be saved from the command line:
+
+```
+python -m advisory_pipeline report --project vulnerable-shopping-app --format pdf --prepared-by "Your name"
+```
+
+| Format | For |
+|---|---|
+| `pdf` | People. Needs Chrome, Edge or Chromium on your computer |
+| `html` | People. The same report as a web page |
+| `cyclonedx` | Other security tools. CycloneDX 1.6 JSON |
+
+The report has a summary, scope, method, remediation plan, all affected findings, open decisions, false alarms with reasons, limits, and a sign-off table. It uses CVE, CVSS and CWE data as published by the sources, and its layout is guided by NIST SP 800-115. It does not certify compliance with any standard.
+
+**Do not publish the dashboard or reports for real projects.** They list weaknesses.
 
 ## The three matching tiers
 

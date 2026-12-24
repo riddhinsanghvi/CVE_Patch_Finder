@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-from advisory_pipeline import agent, dashboard, inventory, pipeline
+from advisory_pipeline import agent, dashboard, export, inventory, pipeline
 from advisory_pipeline.cli import main
 from advisory_pipeline.decisions import DecisionError, Decisions
 from advisory_pipeline.feeds.github import GitHubFeed, parse_advisory
@@ -540,6 +540,33 @@ class Marking(unittest.TestCase):
         self.assertEqual(self.post("undo", ""), 200)
         self.assertEqual(self.run_pipeline()[1]["CVE-1"].status, Status.NEEDS_REVIEW)
 
+    def test_report_download(self):
+        def get(token, **body):
+            req = urllib.request.Request(self.server.url + "report", json.dumps(
+                {"project": "app", "format": "html", "prepared_by": "Me", **body}).encode(), {"X-Token": token})
+            return urllib.request.urlopen(req)
+        self.post("false")
+        with get(self.server.token) as reply:
+            self.assertRegex(reply.headers["Content-Disposition"], r'filename="vulnerability-report-app-[\d-]+\.html"')
+            self.assertIn("different package", reply.read().decode())
+        for args, code in ((("wrong", {}), 403), ((self.server.token, {"format": "exe"}), 409), ((self.server.token, {"project": "x"}), 409)):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                get(args[0], **args[1])
+            self.assertEqual(caught.exception.code, code)
+            caught.exception.close()
+
+    def test_workspace_packages_count_as_direct(self):
+        app = self.dir / "mono"
+        (app / "app" / "web").mkdir(parents=True)
+        (app / "package.json").write_text('{"workspaces": ["app/*"]}')
+        (app / "app" / "web" / "package.json").write_text('{"dependencies": {"vite": "^8.0.0"}}')
+        (app / "package-lock.json").write_text(json.dumps({"packages": {
+            "": {}, "app/web": {"dependencies": {"vite": "^7.0.0"}}, "node_modules/vite": {"version": "8.3.6"},
+            "node_modules/dep": {"version": "1.0.0", "dev": True}}}))
+        p = inventory.load_project("m", app)
+        self.assertEqual([(d.name, d.direct, d.dev) for d in p.dependencies], [("vite", True, False), ("dep", False, True)])
+        self.assertIn("out of date for app/web: vite", p.warnings[0])
+
     def test_true_becomes_affected(self):
         self.assertEqual(self.post("true", ""), 200)
         self.assertEqual(self.run_pipeline()[1]["CVE-1"].status, Status.AFFECTED)
@@ -592,6 +619,69 @@ class Marking(unittest.TestCase):
             urllib.request.urlopen(req)
         caught.exception.close()
         self.assertEqual(self.rows()["CVE-1"].status, Status.NEEDS_REVIEW)
+
+
+class Reports(unittest.TestCase):
+    BAD = "</style><script>alert(1)</script>"
+
+    def report(self, project_name="", version="1.0.0"):
+        ranges = [AffectedRange("p", "npm", start="1.0.0", end="1.2.0", fixed="1.2.0"),
+                  AffectedRange("p", "npm", exact="9.0.0", parseable=False)]
+        first = Advisory("CVE-2026-1", "nvd", self.BAD, "javascript:alert(1)", summary="## Impact\n" + self.BAD + " [x](http://y)",
+                         severity="HIGH", ranges=ranges, cvss_score=7.5, cvss_vector="CVSS:3.1/AV:N", cwes=["CWE-79"])
+        # The first fix, 1.2.0, is itself affected by another advisory
+        second = Advisory("CVE-2026-2", "nvd", "t", severity="LOW",
+                          ranges=[AffectedRange("p", "npm", end="1.3.0", fixed="1.3.0")])
+        projects = [Project(n, ".", [Dependency("p", "npm", version, direct=True)], [f"gap in {n}"]) for n in ("one", "secretapp")]
+        found = [f for adv in (first, second) for p in projects for f in match(adv, p)]
+        context = dashboard.collect("r", datetime.now(UTC), [], [first, second], projects, errors=["nvd: HTTP 503"])
+        return export.Report(context, found, [first, second], project_name, self.BAD)
+
+    def test_untrusted_text_is_escaped(self):
+        html = export.to_html(self.report())
+        self.assertNotIn("<script", html)
+        self.assertNotIn('href="javascript', html)
+        self.assertEqual(html.count("</style>"), 1)
+
+    def test_suggested_version_is_clean_for_every_advisory(self):
+        plan = self.report("one").plan()
+        self.assertEqual([(p["version"], p["target"], p["count"], p["major"]) for p in plan], [("1.0.0", "1.3.0", 2, False)])
+
+    def test_one_project_does_not_leak_another(self):
+        report = self.report("one")
+        for text in (export.to_html(report), export.to_cyclonedx(report)):
+            self.assertIn("gap in one", text)
+            self.assertNotIn("secretapp", text)
+            self.assertIn("nvd: HTTP 503", text)
+        with self.assertRaises(export.ExportError):
+            self.report("three")
+
+    def test_cyclonedx_says_what_is_known(self):
+        data = json.loads(export.to_cyclonedx(self.report("one")))
+        self.assertEqual((data["bomFormat"], data["specVersion"]), ("CycloneDX", "1.6"))
+        v = data["vulnerabilities"][0]
+        self.assertEqual((v["analysis"]["state"], v["cwes"], v["ratings"][0]["method"]), ("in_triage", [79], "CVSSv31"))
+        self.assertEqual(data["components"][0]["purl"], "pkg:npm/p@1.0.0")
+        refs = {c["bom-ref"] for c in data["components"]}
+        self.assertTrue(all(x["affects"][0]["ref"] in refs for x in data["vulnerabilities"]))
+
+    def test_no_findings_is_not_called_secure(self):
+        html = export.to_html(self.report(version="5.0.0"))
+        self.assertIn("does not prove that the project is secure", html)
+
+    def test_pdf_without_a_browser_says_what_to_do(self):
+        with mock.patch.object(export, "BROWSERS", []), mock.patch.object(export.shutil, "which", return_value=None), \
+                mock.patch.dict(export.os.environ, {"REPORT_BROWSER": ""}):
+            with self.assertRaisesRegex(export.ExportError, "Download the web page"):
+                export.to_pdf("x")
+
+    def test_new_source_fields_are_read(self):
+        adv = parse_advisory(github("p", ["< 1.2.0"], cwes=[{"cwe_id": "CWE-79", "name": "x"}],
+                                    cvss_severities={"cvss_v3": {"vector_string": None, "score": None},
+                                                     "cvss_v4": {"vector_string": "CVSS:4.0/AV:N", "score": 8.7}}))
+        self.assertEqual((adv.cvss_score, adv.cvss_vector, adv.cwes), (8.7, "CVSS:4.0/AV:N", ["CWE-79"]))
+        nvd = parse_cve(cve("CVE-2019-10744"))
+        self.assertEqual((nvd.cvss_score, nvd.ranges[0].fixed), (9.1, "4.17.12"))
 
 
 class Patcher(unittest.TestCase):

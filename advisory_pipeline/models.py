@@ -23,6 +23,7 @@ class AffectedRange:
     end_inclusive: bool = False
     exact: str = ""
     parseable: bool = True
+    fixed: str = ""                        # first version the source lists as not affected
 
 
 @dataclass
@@ -38,6 +39,10 @@ class Advisory:
     conditional: bool = False              # depends on platform or configuration
     unresolved: str = ""                   # why a human must read it, if set
     cve: str = ""                          # CVE for an advisory that has its own ID
+    cvss_score: float = 0.0                # 0.0 means the source gives no score
+    cvss_vector: str = ""
+    cwes: list = field(default_factory=list)
+    references: list = field(default_factory=list)
 
     def to_dict(self):
         return asdict(self)
@@ -57,6 +62,7 @@ class Dependency:
     declared: str = ""                     # range from the manifest, if not resolved
     direct: bool = False
     dependents: list = field(default_factory=list)
+    dev: bool = False                      # only used by development tools
 
 
 @dataclass
@@ -81,6 +87,10 @@ class Finding:
     evidence: list = field(default_factory=list)
     source: str = ""
     decision: dict = None                  # set when a person marked it true or false
+    ecosystem: str = ""
+    direct: bool = False
+    dev: bool = False
+    via: list = field(default_factory=list)   # packages that bring it in
 
     @property
     def key(self):

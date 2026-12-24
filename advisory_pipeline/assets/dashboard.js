@@ -122,6 +122,31 @@ function draw() {
   if (!rows.length) rows.push(el("tr", {}, el("td", { colSpan: 7, className: "empty" },
     data.findings.length ? "No findings match these filters." : "No findings. Check the problems and blind spots before you trust this.")));
   $("rows").replaceChildren(...rows);
+  $("report-scope").textContent = `A full vulnerability assessment report for ${$("project").value || "all projects"}. Use the Project filter above to change this. The other filters do not change the report.`;
+}
+
+async function download(kind) {
+  const buttons = $("report-controls").querySelectorAll("button"), status = $("report-status");
+  for (const b of buttons) b.disabled = true;
+  status.textContent = kind === "pdf" ? "Making the PDF. This can take a minute..." : "Making the report...";
+  try {
+    const reply = await fetch("/report", { method: "POST", headers: { "Content-Type": "application/json", "X-Token": data.token },
+      body: JSON.stringify({ project: $("project").value, format: kind, prepared_by: $("prepared").value }) });
+    if (!reply.ok) throw new Error((await reply.json()).error);
+    const name = /filename="([^"]+)"/.exec(reply.headers.get("Content-Disposition"))[1];
+    const url = URL.createObjectURL(await reply.blob());
+    el("a", { href: url, download: name }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    status.textContent = `Downloaded ${name}. It lists weaknesses, so share it with care.`;
+  } catch (e) {
+    status.textContent = "No report was made: " + (e instanceof TypeError ? "the serve command is not running." : e.message);
+  }
+  for (const b of buttons) b.disabled = false;
+}
+if (data.token) {
+  for (const b of $("report-controls").querySelectorAll("button")) b.onclick = () => download(b.dataset.format);
+} else {
+  $("report-controls").replaceChildren(el("p", {}, "To download it, run ", el("code", {}, "python3 -m advisory_pipeline serve"), " in the project folder."));
 }
 
 const names = [...new Set([...data.projects.map(p => p.name), ...data.findings.map(f => f.project)])].sort();

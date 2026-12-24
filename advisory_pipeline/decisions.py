@@ -25,7 +25,8 @@ class DecisionError(Exception):
 
 def basis(advisory, finding):
     """Identifies exactly what a decision was based on."""
-    ranges = sorted(json.dumps(vars(r), sort_keys=True) for r in advisory.ranges)
+    fields = ("package", "ecosystem", "start", "start_inclusive", "end", "end_inclusive", "exact", "parseable")
+    ranges = sorted(json.dumps({k: getattr(r, k) for k in fields}, sort_keys=True) for r in advisory.ranges)
     seen = [advisory.id, advisory.summary, ranges, finding.project, finding.package, finding.version]
     return hashlib.sha256(json.dumps(seen).encode()).hexdigest()
 

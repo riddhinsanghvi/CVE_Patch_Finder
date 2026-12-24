@@ -39,6 +39,9 @@ button { cursor:pointer; }
 select { max-width:240px; }
 #count { margin-left:auto; color:var(--soft); }
 :focus-visible { outline:2px solid var(--link); outline-offset:2px; }
+#report-controls { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:8px 0; }
+#report-controls label { color:var(--soft); }
+button:disabled { opacity:.55; cursor:default; }
 .scroll { position:relative; overflow-x:auto; background:var(--card); border:1px solid var(--line); border-radius:8px; }
 table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
 th, td { text-align:left; vertical-align:top; padding:9px 12px; border-top:1px solid var(--line); }

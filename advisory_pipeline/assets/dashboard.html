@@ -13,6 +13,7 @@
   <header>
     <h1>Advisory dashboard</h1>
     <p id="meta"></p>
+    <p><a href="#report">Download report</a></p>
   </header>
   <section id="alerts" aria-label="Problems with this run"></section>
   <section id="tiles" aria-label="Filter by status"></section>
@@ -31,6 +32,17 @@
         <tbody id="rows"></tbody>
       </table>
     </div>
+  </section>
+  <section id="report" aria-labelledby="report-title">
+    <h2 id="report-title">Download report</h2>
+    <p id="report-scope"></p>
+    <div id="report-controls">
+      <label>Prepared by <input id="prepared" type="text" maxlength="100" placeholder="Your name"></label>
+      <button type="button" data-format="pdf">PDF</button>
+      <button type="button" data-format="html">Web page</button>
+      <button type="button" data-format="cyclonedx">CycloneDX file for other tools</button>
+    </div>
+    <p id="report-status" role="status"></p>
   </section>
   <section id="unread"></section>
   <section id="projects"></section>

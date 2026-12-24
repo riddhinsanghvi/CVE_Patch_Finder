@@ -52,6 +52,10 @@ def parse_cve(cve):
     text = next((d["value"] for d in cve.get("descriptions", []) if d.get("lang") == "en"), "")
     advisory = Advisory(cve["id"], "nvd", cve["id"], f"https://nvd.nist.gov/vuln/detail/{cve['id']}",
                         cve.get("published", ""), text, _severity(cve.get("metrics", {})))
+    advisory.cvss_score, advisory.cvss_vector = _score(cve.get("metrics", {}))
+    advisory.cwes = sorted({d["value"] for w in cve.get("weaknesses", []) for d in w.get("description", [])
+                            if re.fullmatch(r"CWE-\d+", d.get("value", ""))})
+    advisory.references = [r["url"] for r in cve.get("references", []) if r.get("url")][:10]
     if cve.get("vulnStatus") == "Rejected":
         return advisory
     for config in cve.get("configurations", []):
@@ -120,6 +124,7 @@ def parse_range(name, ecosystem, text):
             rng.start_inclusive = op == ">="
         elif slot == "end":
             rng.end_inclusive = op == "<="
+            rng.fixed = "" if rng.end_inclusive else rng.end
     if rng.exact and (rng.start or rng.end):
         rng.parseable = False
     return rng
@@ -138,8 +143,20 @@ def _range(m):
     rng.end_inclusive = "versionEndIncluding" in m
     if version not in ("*", "-"):
         rng.exact = version
+    rng.fixed = m.get("versionEndExcluding", "")
     rng.parseable = version != "-" and update in ("*", "-")
     return rng
+
+
+def _score(metrics):
+    for key in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+        for m in metrics.get(key, [])[:1]:
+            data = m.get("cvssData", {})
+            vector = data.get("vectorString", "")
+            # leaves out the optional metrics that were not set, which only add length
+            vector = "/".join(p for p in vector.split("/") if not p.endswith(":X"))
+            return float(data.get("baseScore") or 0), vector
+    return 0.0, ""
 
 
 def _severity(metrics):

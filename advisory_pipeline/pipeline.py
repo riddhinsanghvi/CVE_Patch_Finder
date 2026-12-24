@@ -57,11 +57,15 @@ def merged(group_id, group):
     """One advisory for display and for the agent. GitHub's text comes first."""
     group = sorted(group, key=lambda a: a.source != "github")
     first = group[0]
+    scored = next((a for a in group if a.cvss_score), first)
     title = first.title if first.title.startswith(group_id) else f"{group_id}: {first.title}"
     return Advisory(group_id, " + ".join(sorted({a.source for a in group})), title, first.url, first.published,
                     "\n\n".join(a.summary for a in group), next((a.severity for a in group if a.severity), ""),
                     [r for a in group for r in a.ranges], any(a.conditional for a in group),
-                    "" if first.source == "github" else first.unresolved)
+                    "" if first.source == "github" else first.unresolved,
+                    cvss_score=scored.cvss_score, cvss_vector=scored.cvss_vector,
+                    cwes=sorted({c for a in group for c in a.cwes}),
+                    references=list(dict.fromkeys(r for a in group for r in a.references))[:10])
 
 
 def unanalysed(advisories, projects):
