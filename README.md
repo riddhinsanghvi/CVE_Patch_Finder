@@ -1,63 +1,116 @@
 # CVE Patch Finder
 
-A security pipeline for the software development life cycle (SDLC). It has two parts:
+[![tests](https://github.com/riddhinsanghvi/CVE_Patch_Finder/actions/workflows/tests.yml/badge.svg)](https://github.com/riddhinsanghvi/CVE_Patch_Finder/actions/workflows/tests.yml)
 
-1. **Advisory pipeline** (`advisory_pipeline/`): reads new security advisories, finds which of your projects are affected, and sends the decisions to a GitLab merge request for a person to review.
-2. **Patcher** (`pipeline/cve_patch_finder.py`): fixes the vulnerable packages in a Node.js project and rolls back if the tests fail.
+Finds which of your projects use packages with known vulnerabilities, tells you what to upgrade, and asks a person when the data is not clear.
 
-Python 3.9+ and no pip packages.
+- Checks npm and Python projects against the **GitHub Advisory Database** and **NVD**
+- Matched Snyk on **45 of 47** CVE findings in the demo app ([details](#how-accurate-is-it))
+- Shows results in a local dashboard where you can mark unclear findings true or false
+- Makes PDF and CycloneDX 1.6 reports
+- Python 3.9 or later, with no packages to install
 
----
+![Dashboard with 133 affected findings for the demo app](docs/dashboard.png)
 
-# Part 1: Advisory pipeline
+*The demo app is vulnerable on purpose.*
 
-```
- GitHub --+-> three-tier match -> Claude agent -> report and dashboard
- NVD -----+    (all projects)     (if enabled)      |
-                                                    v
-                      kill switch -> GitLab merge request
-                                  -> GitLab issues (off by default)
-```
+## Quick start
 
-## Try it in one minute, no keys needed
+On Windows, use `python` instead of `python3`.
 
 ```
-python -m advisory_pipeline import-nvd tests/fixtures/nvd/CVE-2019-10744.json tests/fixtures/nvd/CVE-2024-45590.json
-python -m advisory_pipeline run --no-poll
+git clone https://github.com/riddhinsanghvi/CVE_Patch_Finder.git
+cd CVE_Patch_Finder
+python3 -m advisory_pipeline run
+python3 -m advisory_pipeline serve
 ```
 
-Open `state/dashboard.html` in a browser to see the results. A Markdown report is also written to `state/reports/`. To read the live feeds, leave out `--no-poll`.
+`run` checks the demo app against live data. It can take a few minutes, because NVD limits how fast it can be read. `serve` opens the dashboard in your browser.
 
-## Dashboard
-
-![Dashboard showing findings for the demo app](docs/dashboard.png)
-
-The example shows the demo app checked against GitHub advisories and NVD records from December 2026.
-
-Every run writes `state/dashboard.html`, a single file that works offline. You can filter findings by status, project and severity, and open each one to see the reason and any proof the agent quoted. Feed errors and blind spots are shown too.
-
-### Mark findings true or false
-
-The file is read only. To decide on "needs review" findings, open the same page with buttons:
+To try it offline, load the two sample records first:
 
 ```
-python -m advisory_pipeline serve
+python3 -m advisory_pipeline import-nvd tests/fixtures/nvd/CVE-2019-10744.json tests/fixtures/nvd/CVE-2024-45590.json
+python3 -m advisory_pipeline run --no-poll
 ```
 
-- **True, needs fixing** moves the finding to Affected.
-- **False alarm** moves it out of the way. It needs a short reason.
-- Both can be undone. They are saved in `decisions.json` in your config folder and used in later runs.
-- If the advisory or your installed version changes, the finding goes back to review.
-- Only "needs review" findings can be marked, so a mark can never hide one that the version check calls affected.
+## Check your own projects
 
-The page is only reachable from your own computer. If the decisions file is damaged, no decision is used and the run reports an error.
-
-### Download a report
-
-The dashboard opened with `serve` has a "Download report" section. It uses the Project filter. The same reports can be saved from the command line:
+Make a private config folder outside this repo, so you do not publish which projects you scan:
 
 ```
-python -m advisory_pipeline report --project vulnerable-shopping-app --format pdf --prepared-by "Your name"
+mkdir -p ~/cve-config
+```
+
+Save this as `~/cve-config/projects.json`:
+
+```json
+{
+  "projects": [
+    {"name": "my-app", "path": "/full/path/to/my-app"}
+  ]
+}
+```
+
+Then run it with that folder:
+
+```
+python3 -m advisory_pipeline --config ~/cve-config run
+python3 -m advisory_pipeline serve
+```
+
+Each project needs a `package-lock.json` (version 2 or 3) or a `requirements.txt`. npm workspaces are supported.
+
+## How it works
+
+```
+ GitHub --+
+          +--> match in three tiers --> dashboard --> PDF, web page or CycloneDX report
+ NVD -----+            |                    ^
+                       v                    |
+                 not clear enough --> a person decides
+```
+
+### Three matching tiers
+
+| Tier | What is known | Possible answers |
+|---|---|---|
+| 1 Exact | The exact installed version, and the advisory names the same package | Affected, not affected, or needs review |
+| 2 Declared | Only a range such as `^4.17.0` | Affected or not affected if the whole range agrees, otherwise needs review |
+| 3 Name | The name matches, but the advisory does not say if it means npm, Python or something else | Needs review or not affected, never affected |
+
+Tier 3 exists because the same name can mean different software. A CVE for GNU `tar`, the Linux command, also matches the npm package `tar`.
+
+### Never guess safe
+
+A wrong "not affected" hides a real problem and nobody notices. So:
+
+- If two sources disagree, **affected** wins, and the reason says who disagrees.
+- A version that cannot be compared goes to a person.
+- An NVD record that lists only single versions cannot rule out the others. NVD lists only axios 1.5.1 for CVE-2023-45857, but older versions are affected too.
+- If a data source fails, the run says so and exits with code 2.
+- A missing or outdated lockfile is shown as a blind spot.
+
+### A person decides the unclear ones
+
+In the dashboard opened with `serve`, you can mark a "needs review" finding:
+
+- **True, needs fixing** moves it to Affected.
+- **False alarm** needs a written reason.
+- The decision is kept for later runs, and can be undone.
+- If the advisory or your installed version changes, the finding opens again.
+- A finding that the version check calls affected cannot be marked, so it cannot be hidden.
+
+The page can only be reached from your own computer.
+
+## Reports
+
+<img src="docs/report.png" alt="First page of the vulnerability assessment report" width="480">
+
+Use the "Download report" section of the dashboard, or the command line:
+
+```
+python3 -m advisory_pipeline report --project vulnerable-shopping-app --format pdf --prepared-by "Your name"
 ```
 
 | Format | For |
@@ -66,332 +119,89 @@ python -m advisory_pipeline report --project vulnerable-shopping-app --format pd
 | `html` | People. The same report as a web page |
 | `cyclonedx` | Other security tools. CycloneDX 1.6 JSON |
 
-The report has a summary, scope, method, remediation plan, all affected findings, open decisions, false alarms with reasons, limits, and a sign-off table. It uses CVE, CVSS and CWE data as published by the sources, and its layout is guided by NIST SP 800-115. It does not certify compliance with any standard.
+The report has a summary, scope, method, upgrade plan, every affected finding, open decisions, false alarms with their reasons, known gaps, and a sign-off table. It uses CVE, CVSS and CWE data from the sources, and NIST SP 800-115 guided the layout. It does not certify compliance with any standard.
 
-**Do not publish the dashboard or reports for real projects.** They list weaknesses.
+**Do not publish dashboards or reports for real projects.** They list weaknesses.
 
-## The three matching tiers
+## How accurate is it?
 
-| Tier | What is known | Strongest answer it can give |
-|---|---|---|
-| 1 Exact | Exact version from a lockfile or pin, same ecosystem | Affected or not affected |
-| 2 Declared | Only a range such as `^4.17.0` | Affected or not affected if the whole range agrees, otherwise needs review |
-| 3 Name | The advisory does not state the ecosystem | Needs review or not affected, never affected |
-
-## Never guess safe
-
-"Not affected" is the dangerous answer, because it hides a real problem. So:
-
-- A version that cannot be parsed or compared gives **needs review**.
-- NVD records that list only single versions cannot rule other versions out.
-- A failed feed is reported, keeps its old checkpoint, and makes the run exit with code 2.
-- A missing or outdated lockfile is shown in the report as a blind spot.
-
-## The Claude agent
-
-Some CVEs depend on how a package is used. For example, CVE-2024-45590 in body-parser needs URL encoding to be enabled. For these, the agent reads the project with read-only tools and gives a verdict.
-
-It cannot mark anything safe by itself. A "not affected" answer becomes **proposed safe** only if the code confirms that:
-
-- every quoted line exists at the stated file and line, and is not just a comment
-- the package is a direct dependency and no other package also uses it
-
-A person must then approve it in the merge request. An error, timeout, refusal or missing proof leaves the finding as affected.
-
-The agent cannot leave the project folder or open files that look like secrets (`.env`, keys, credentials). Advisory text and project files are treated as untrusted. **Turning the agent on sends source code from your projects to the Claude API.**
-
-## Flags and kill switch
-
-`config/flags.json`, all off by default:
-
-| Flag | Effect |
-|---|---|
-| `agent` | Claude triage. Needs `ANTHROPIC_API_KEY` |
-| `gitlab_mr` | One merge request per run with new or changed findings |
-| `auto_ticket` | GitLab issues for affected findings that were already in a merge request. At most 5 per run, no duplicates |
-
-A flag alone is not enough to write to GitLab. Writes also need a time-limited permit, which is checked before every write:
-
-```
-python -m advisory_pipeline allow-writes --hours 8
-python -m advisory_pipeline stop-writes
-```
-
-If the permit is missing, expired or damaged, writes stop.
-
-## Set up
-
-1. List your projects in `config/projects.json`. Supported: `package-lock.json` (v2, v3) and `requirements.txt`.
-2. Set environment variables as needed: `ANTHROPIC_API_KEY`, `ADVISORY_MODEL`, `NVD_API_KEY`, `GITHUB_TOKEN`, `GITLAB_URL`, `GITLAB_PROJECT`, `GITLAB_TOKEN`, `GITLAB_TARGET_BRANCH`.
-3. For hourly runs, use the schedule described in `.gitlab-ci.yml`.
-
-`python -m advisory_pipeline metrics` prints real counts from your own database.
-
-## How well does it match?
-
-Checked against the Snyk report in this repo, using GitHub's published advisory files and NVD records from December 2026. `scripts/compare_with_snyk.py` repeats the check with current data. Of 47 Snyk findings that have a CVE:
+Compared with the Snyk report in this repo, using GitHub and NVD data from December 2026. Of 47 Snyk findings that have a CVE:
 
 | Result | Count |
 |---|---|
 | Affected, same as Snyk | 45 |
 | Different answer | 2 |
 
-- CVE-2024-11831 (serialize-javascript 1.7.0): GitHub's affected range does not include this version.
-- CVE-2019-16772 (serialize-javascript 1.7.0): NVD names a different package, `serialize-to-js`.
+- **CVE-2024-11831:** GitHub's affected range does not include the installed version, serialize-javascript 1.7.0.
+- **CVE-2019-16772:** NVD names a different package, `serialize-to-js`.
 
-With NVD alone, only 40 of the 47 were marked affected.
+With NVD alone, only 40 of the 47 were marked affected. Run `python3 scripts/compare_with_snyk.py` to repeat the check with current data.
 
-## Where the data comes from
+This is one app and one scanner, so it shows that the matching works. It is not a general accuracy score.
 
-- **GitHub Advisory Database:** asked about every package you use, so it returns old and new advisories. It uses the real npm and PyPI names. This sends your package names to GitHub, but not your versions or code.
-- **NVD:** new and changed CVEs since the last run. Most new CVEs have not been analysed by NVD yet, so the pipeline then uses the versions stated by the reporter in the same record.
+## What has been tested
 
-When sources disagree about a CVE, "affected" wins and the reason says who disagrees.
+| Part | Status |
+|---|---|
+| GitHub and NVD data, matching, dashboard, reports | Used on live data |
+| Claude agent | Automated tests with a stand-in only. Off by default |
+| GitLab merge requests and issues | Automated tests with a stand-in only. Off by default |
 
 ## Known limits
 
-- Snyk also reported 5 issues without a CVE. This pipeline does not list them.
-- If a CVE is not in GitHub's database and NVD uses a different package name, it can be missed. If the description opens with an installed package name, it is listed for a person to read.
+- Only published advisories can be found. Snyk also reported 5 issues without a CVE that this tool does not list.
+- It does not test whether a vulnerability can be exploited in your project.
+- The first run reads the last 7 days of NVD changes. GitHub covers older advisories.
+- A CVE can be missed if it is not in GitHub's database and NVD uses a different package name.
+- The names of your packages are sent to GitHub. Your versions and code are not.
 - GitHub allows 60 requests an hour without a token. Set `GITHUB_TOKEN` if you have many projects.
-- The agent checks at most 20 findings per run to limit cost. The rest stay affected and are checked on later runs.
 
-## Tests
+## Optional features
+
+All of these are off in `config/flags.json`.
+
+### Claude agent
+
+Some CVEs only matter if a package is used in a certain way. For example, CVE-2024-45590 in body-parser needs URL encoding to be enabled. The `agent` flag lets Claude read the project with read-only tools and give an opinion on these affected findings.
+
+- It cannot mark anything safe alone. It can only propose it, and a person must agree.
+- A proposal counts only if every line it quotes exists in the project files, and no other package also uses the vulnerable one.
+- An error, a refusal or missing proof leaves the finding as affected.
+- It cannot leave the project folder or open files that look like secrets.
+- It checks at most 20 findings per run, to limit cost.
+
+It needs `ANTHROPIC_API_KEY`, costs money per use, and **sends source code from your projects to the Claude API**.
+
+### GitLab
+
+| Flag | Effect |
+|---|---|
+| `gitlab_mr` | One merge request per run with new or changed findings |
+| `auto_ticket` | Issues for affected findings that were already in a merge request. At most 5 per run, no duplicates |
+
+A flag alone is not enough. Writing to GitLab also needs a permit that expires, and it is checked before every write:
 
 ```
-python -m unittest discover -s tests
+python3 -m advisory_pipeline allow-writes --hours 8
+python3 -m advisory_pipeline stop-writes
 ```
 
----
+Set `GITLAB_PROJECT` and `GITLAB_TOKEN`. `GITLAB_URL` and `GITLAB_TARGET_BRANCH` are optional. For hourly runs, see `.gitlab-ci.yml`.
 
-# Part 2: Patcher
+## The patcher
 
-An automated CVE remediation pipeline for Node.js projects. Give it a Snyk or npm audit report and it looks up every vulnerability on NVD, checks GitHub Advisories and the official library changelog for the latest safe version, detects whether each vulnerable package is a direct or transitive dependency, and patches your package.json accordingly. After patching it runs your test suite and rolls back if anything breaks.
-
-No API key needed. No paid services. Just Python and public APIs.
-
----
-
-## What it does
-
-Most developers know their dependencies are vulnerable but fixing them manually is tedious. CVE Patch Finder handles the entire process in one command:
-
-1. Parses the vulnerability report and extracts every CVE ID, affected package, and installed version
-2. Prints a table so you can see the full picture before anything changes
-3. Looks up each CVE on NVD to get the CVSS score and severity
-4. For each vulnerable package, finds the latest safe version by checking three sources
-5. Detects whether the package is a direct or transitive dependency and traces which parent brought it in
-6. Patches package.json directly for direct deps, or writes to the overrides section for transitive deps
-7. Runs your test suite after patching and restores the backup if tests fail
-
----
-
-## How the latest safe version is picked
-
-The pipeline does not just use the minimum fix version the scanner recommends. It starts at the latest published version and walks backwards, checking each candidate across three layers before accepting it:
-
-**Layer 1: NVD:** checks whether the candidate version falls inside the affected version range of any known CVE.
-
-**Layer 2: GitHub Advisory Database:** catches advisories that maintainers file on GitHub before NVD processes them, and advisories NVD never picks up at all. This is the same source npm audit itself uses.
-
-**Layer 3: Official changelog:** fetches the CHANGELOG and release notes from the official GitHub repo and scans for security-specific keywords. This catches vulnerabilities that maintainers fix quietly without ever filing a CVE or advisory.
-
-The first candidate that is clean across all three layers gets chosen. If nothing is clean above the minimum fix version, the pipeline falls back to the fix version itself. If a source cannot be reached, the version counts as unconfirmed: the pipeline uses the minimum fix version and marks it for review. Results are memoized so the same package version is never checked twice in a single run.
-
----
-
-## How transitive dependencies are handled
-
-A transitive dependency is a package that was pulled in by one of your dependencies rather than being listed in your package.json directly. For example `qs` comes in through `express`: it is never in your package.json but your project is still vulnerable if `qs` has a CVE.
-
-The pipeline detects this by checking whether the vulnerable package appears in your `dependencies` or `devDependencies`. If it does not, it runs `npm ls` to walk the full installed dependency tree and identify which of your direct dependencies is responsible for pulling it in.
-
-For the fix, since you cannot patch a transitive dep directly in package.json, the pipeline writes it to the `overrides` section instead:
-
-```json
-"overrides": {
-    "qs": "6.15.0"
-}
-```
-
-npm reads this section during installation and forces that version throughout the entire dependency tree, regardless of what any parent package originally declared.
-
----
+`pipeline/cve_patch_finder.py` is a separate, older tool. It reads a Snyk or npm audit report, upgrades the vulnerable packages in a Node.js project, runs the tests, and puts the old files back if they fail. See [docs/patcher.md](docs/patcher.md).
 
 ## Project structure
 
 ```
-CVE_Patch_Finder/
-├── advisory_pipeline/        <- part 1
-├── config/                   <- projects and feature flags
-├── scripts/                  <- comparison with Snyk
-├── tests/                    <- Python tests
-├── .gitlab-ci.yml            <- tests and hourly run
-├── vulnerable-shopping-app/
-│   ├── package.json          <- deliberately old/vulnerable versions
-│   ├── server.js             <- Express API
-│   ├── public/index.html     <- served at /shop
-│   └── tests/app.test.js     <- Jest tests (8 tests)
-├── pipeline/
-│   ├── cve_patch_finder.py   <- the pipeline
-│   └── reports/              <- put your scan reports here
-├── scan.sh
-└── README.md
+advisory_pipeline/         the main tool
+config/                    demo project list and feature flags
+docs/                      patcher guide and screenshots
+pipeline/                  the patcher and the Snyk report used for comparison
+scripts/                   comparison with Snyk
+tests/                     automated tests
+vulnerable-shopping-app/   demo app with old packages, do not deploy it
 ```
 
----
-
-## Requirements
-
-- Python 3.9+
-- Node.js 16+
-
-No pip packages needed. The pipeline uses only the Python standard library.
-
----
-
-## Running the project
-
-**Step 1: install app dependencies**
-
-```cmd
-cd vulnerable-shopping-app
-npm install
-cd ..
-```
-
-**Step 2: generate a Snyk report**
-
-```cmd
-cd vulnerable-shopping-app
-snyk auth
-snyk test --json > ..\pipeline\reports\Snyk_report.json
-cd ..
-```
-
-If you do not have Snyk, use npm audit instead:
-
-```cmd
-cd vulnerable-shopping-app
-npm audit --json > ..\pipeline\reports\npm_audit_report.json
-cd ..
-```
-
-**Step 3: run the pipeline**
-
-```cmd
-python pipeline\cve_patch_finder.py --format snyk --report pipeline\reports\Snyk_report.json --app-dir vulnerable-shopping-app --patch-all
-```
-
-The patcher installs the new versions and runs the tests itself.
-
-**Step 4: verify**
-
-```cmd
-cd vulnerable-shopping-app
-npm audit
-npm test
-```
-
----
-
-## Command options
-
-```
---report PATH       path to the scan report JSON
---format            snyk or npm (auto-detected from filename)
---app-dir PATH      folder containing package.json
---severity          severity levels to include, e.g. critical,high,medium
-                    default is critical,high
---patch-all         apply everything including packages flagged for review
---dry-run           show what would change without touching any files
-```
-
----
-
-## Why Snyk over npm audit
-
-Snyk reports include the real CVE ID directly in an `identifiers.CVE` field, a CVSS score per vulnerability, and the exact fix version in `fixedIn`. npm audit uses GHSA IDs rather than CVE IDs and its severity scale differs from NVD: the same vulnerability that npm audit calls critical, Snyk often classifies as high. Both formats are supported but Snyk gives cleaner data.
-
----
-
-## Confidence scoring
-
-After looking up a CVE on NVD the pipeline maps the CVSS score to a confidence value using NVD's own severity bands:
-
-| CVSS range | NVD severity | Confidence | Decision |
-|---|---|---|---|
-| 9.0 - 10.0 | Critical | 90% | AUTO_PATCH |
-| 7.0 - 8.9  | High     | 70% | REVIEW     |
-| 4.0 - 6.9  | Medium   | 50% | REVIEW     |
-| 0.1 - 3.9  | Low      | 30% | MANUAL     |
-| unknown    | -        | 60% | REVIEW     |
-
-A score of 80 or above gets auto-patched if the new version was confirmed clean. Between 50 and 79 gets flagged for review. Below 50 is left for manual handling. The `--patch-all` flag overrides all of this and patches everything.
-
----
-
-## Safety mechanisms
-
-Before modifying anything the pipeline saves a backup of your package.json as `package.json.bak_run1`. After patching it runs `npm install` and `npm test`. If either fails or cannot run, the original package.json and package-lock.json are restored. The `--dry-run` flag lets you preview everything without touching any files.
-
----
-
-## Output reports
-
-Every run writes two files to `pipeline/patches/`:
-
-- `remediation_report_run1_TIMESTAMP.md`: human readable, includes CVE details, CVSS scores, dependency type, chosen version, whether it is the npm latest, and what was patched
-- `remediation_report_run1_TIMESTAMP.json`: same data in JSON for downstream tooling
-
----
-
-## The demo app
-
-`vulnerable-shopping-app` is a simple Express shopping API with dependencies pinned to old versions that have real CVEs. It exists so you have something to actually run the pipeline against.
-
-| Package | Version | CVE | Type |
-|---|---|---|---|
-| lodash | 4.17.4 | CVE-2019-10744 | Prototype pollution |
-| axios | 0.18.0 | CVE-2023-45857 | Cookie exposure |
-| serialize-javascript | 1.7.0 | CVE-2019-16769 | XSS |
-| minimist | 1.2.0 | CVE-2020-7598 | Prototype pollution |
-| jsonwebtoken | 8.3.0 | CVE-2022-23529 | RCE |
-| ejs | 3.1.6 | CVE-2022-29078 | Template injection |
-| node-fetch | 2.6.0 | CVE-2022-0235 | SSRF |
-| body-parser | 1.18.0 | CVE-2024-45590 | DoS |
-
-To start the app:
-
-```cmd
-cd vulnerable-shopping-app
-node server.js
-```
-
-API runs at `http://localhost:3000` and the UI at `http://localhost:3000/shop`.
-
-To run the tests:
-
-```cmd
-npm test
-```
-
----
-
-## APIs used
-
-All three are free and require no account or API key.
-
-`services.nvd.nist.gov/rest/json/cves/2.0`: the NVD CVE database. Rate limited to 5 requests per 30 seconds without an API key so the pipeline waits 6.5 seconds between lookups.
-
-`registry.npmjs.org/{package}`: the npm package registry. Returns every published version of a package so the pipeline can find the highest version that is still above the minimum fix version.
-
-`api.github.com/advisories`: the GitHub Advisory Database. Returns security advisories filed by package maintainers. Rate limited to 60 requests per hour unauthenticated.
-
----
-
-## Notes
-
-- `pipeline/patches/` and `*.bak_*` files are excluded from git via `.gitignore`
-- All file reads and writes use explicit UTF-8 encoding to avoid crashes on Windows
-- Paths are resolved to absolute before use to prevent issues with relative paths on Windows
-- The `overrides` section in package.json is created automatically if it does not exist
+Run the tests with `python3 -m unittest discover -s tests`. GitHub runs them on Python 3.9 and 3.13 for every change.
