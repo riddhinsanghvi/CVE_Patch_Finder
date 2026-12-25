@@ -63,13 +63,23 @@ Each project needs a `package-lock.json` (version 2 or 3) or a `requirements.txt
 
 ## How it works
 
+```mermaid
+flowchart TD
+    P["Your projects<br>package-lock.json or requirements.txt"] --> M
+    G["GitHub Advisory Database"] --> M
+    N["NVD"] --> M
+    M{"Match in three tiers"} -->|"version is in an affected range"| A["Affected"]
+    M -->|"not clear enough"| R["Needs review"]
+    M -->|"version is outside every range"| O["Ruled out"]
+    R --> H{"A person decides"}
+    H -->|"true"| A
+    H -->|"false, with a reason"| F["False alarm"]
+    A --> D["Dashboard and reports"]
+    F --> D
+    O --> D
 ```
- GitHub --+
-          +--> match in three tiers --> dashboard --> PDF, web page or CycloneDX report
- NVD -----+            |                    ^
-                       v                    |
-                 not clear enough --> a person decides
-```
+
+Until a person decides, a finding stays open in the dashboard and in every report. The Claude agent and GitLab are optional and off by default, so they are not shown here.
 
 ### Three matching tiers
 
