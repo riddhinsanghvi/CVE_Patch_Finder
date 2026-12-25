@@ -9,7 +9,7 @@
  *  - minimist@1.2.0       → CVE-2020-7598   (prototype pollution)
  *  - express@4.16.0       → CVE-2022-24999  (open redirect)
  *  - ejs@3.1.6            → CVE-2022-29078  (RCE via template injection)
- *  - jsonwebtoken@8.3.0   → CVE-2022-23529  (remote code execution)
+ *  - jsonwebtoken@8.3.0   → CVE-2022-23539  (weak key types accepted)
  */
 
 const express    = require('express');
@@ -88,7 +88,7 @@ app.post('/auth/register', async (req, res) => {
   const user = { id: users.length + 1, username, email, password, createdAt: new Date() };
   users.push(user);
 
-  // jsonwebtoken@8.3.0 – CVE-2022-23529
+  // jsonwebtoken@8.3.0 – CVE-2022-23539
   const token = jwt.sign({ userId: user.id, email }, SECRET, { expiresIn: '24h' });
   res.status(201).json({ message: 'Registered successfully', token, userId: user.id });
 });
