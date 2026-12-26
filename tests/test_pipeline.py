@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-from advisory_pipeline import agent, dashboard, export, inventory, pipeline
+from advisory_pipeline import agent, dashboard, export, fixes, inventory, pipeline
 from advisory_pipeline.cli import main
 from advisory_pipeline.decisions import DecisionError, Decisions
 from advisory_pipeline.feeds.github import GitHubFeed, parse_advisory
@@ -740,6 +740,54 @@ class Patcher(unittest.TestCase):
     def test_missing_npm_is_a_failure(self):
         with mock.patch.object(self.mod.subprocess, "run", side_effect=FileNotFoundError("npm")):
             self.assertFalse(self.mod.run_tests("."))
+
+    def test_pipeline_format_keeps_npm_and_drops_other_ecosystems(self):
+        data = {"findings": [
+            {"cve": "CVE-2019-10744", "package": "lodash", "ecosystem": "npm",
+             "installed": "4.17.4", "fixed": "4.17.12", "severity": "critical", "title": "t"},
+            {"cve": "CVE-X", "package": "flask", "ecosystem": "pypi",
+             "installed": "1.0", "fixed": "2.0", "severity": "high", "title": "t"},
+        ]}
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "fixes.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            vulns = self.mod.parse_pipeline_report(str(path))
+        # pypi is dropped because the patcher only edits a Node package.json
+        self.assertEqual([(v["package"], v["installed"], v["fix_hint"]) for v in vulns],
+                         [("lodash", "4.17.4", "4.17.12")])
+
+
+class Fixes(unittest.TestCase):
+    """The bridge that hands AFFECTED findings from the pipeline to the patcher."""
+
+    def store_with_findings(self):
+        store = Store(":memory:")
+        store.save_advisories([
+            Advisory("CVE-A", "nvd", "lodash flaw",
+                     ranges=[AffectedRange("lodash", "npm", end="4.17.12", fixed="4.17.12")]),
+            Advisory("CVE-B", "nvd", "ejs flaw",
+                     ranges=[AffectedRange("ejs", "npm", end="3.1.7")]),   # no named fix, use the end
+        ])
+        store.save_finding(Finding("CVE-A", "app", "lodash", "4.17.4", Status.AFFECTED, 1, "r", ecosystem="npm", direct=True), "")
+        store.save_finding(Finding("CVE-B", "app", "ejs", "3.1.6", Status.AFFECTED, 1, "r", ecosystem="npm"), "")
+        store.save_finding(Finding("CVE-C", "app", "qs", "6.5.1", Status.PROPOSED_SAFE, 1, "r", ecosystem="npm"), "")
+        store.save_finding(Finding("CVE-D", "app", "tar", "4.4.19", Status.NEEDS_REVIEW, 3, "r", ecosystem="npm"), "")
+        return store
+
+    def test_only_affected_are_exported_with_a_fix_version(self):
+        items = fixes.fix_items(self.store_with_findings())
+        # proposed_safe and needs_review are left out; the end stands in for a missing fix
+        self.assertEqual({(i["package"], i["fixed"]) for i in items},
+                         {("lodash", "4.17.12"), ("ejs", "3.1.7")})
+
+    def test_export_writes_a_patcher_readable_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "fixes.json"
+            written = fixes.export(self.store_with_findings(), path)
+            data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(len(written), 2)
+        self.assertEqual(data["source"], "advisory_pipeline")
+        self.assertEqual({f["package"] for f in data["findings"]}, {"lodash", "ejs"})
 
 
 if __name__ == "__main__":

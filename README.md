@@ -202,6 +202,15 @@ Set `GITLAB_PROJECT` and `GITLAB_TOKEN`. `GITLAB_URL` and `GITLAB_TARGET_BRANCH`
 
 `pipeline/cve_patch_finder.py` is a separate, older tool. It reads a Snyk or npm audit report, upgrades the vulnerable packages in a Node.js project, runs the tests, and puts the old files back if they fail. See [docs/patcher.md](docs/patcher.md).
 
+To run find and fix as one flow, export this tool's affected findings and hand them to the patcher:
+
+```
+python3 -m advisory_pipeline export-fixes
+python3 pipeline/cve_patch_finder.py --format pipeline --report state/fixes.json --app-dir vulnerable-shopping-app --patch-all
+```
+
+`export-fixes` writes the findings marked affected to `state/fixes.json`, each with the first safe version. See [docs/patcher.md](docs/patcher.md) for details.
+
 ## Project structure
 
 ```
