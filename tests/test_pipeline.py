@@ -758,6 +758,23 @@ class Patcher(unittest.TestCase):
             "x", "1.0.0", ["1.0.0", "2.0.0", "3.0.0-beta.1"], "2.0.0", allow_prerelease=True)
         self.assertEqual(version, "3.0.0-beta.1")          # beta chosen only when allowed
 
+    def test_incremental_keeps_passers_and_reverts_failers(self):
+        targets = [
+            {"package": "a", "installed": "1.0.0", "latest_safe": "2.0.0", "is_transitive": False, "label": "AUTO_PATCH"},
+            {"package": "b", "installed": "1.0.0", "latest_safe": "2.0.0", "is_transitive": False, "label": "AUTO_PATCH"},
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            pkg_json = str(Path(d) / "package.json")
+            Path(pkg_json).write_text(json.dumps({"dependencies": {"a": "1.0.0", "b": "1.0.0"}}), encoding="utf-8")
+            # the fake suite fails whenever b has been bumped, and passes otherwise
+            self.mod.run_tests = lambda app_dir: json.loads(Path(pkg_json).read_text())["dependencies"]["b"] == "1.0.0"
+            kept, reverted = self.mod.apply_incrementally(pkg_json, d, targets)
+            final = json.loads(Path(pkg_json).read_text())
+        self.assertEqual(final["dependencies"]["a"], "2.0.0")   # a passed, so it stays
+        self.assertEqual(final["dependencies"]["b"], "1.0.0")   # b failed, so it is reverted
+        self.assertEqual((len(kept), len(reverted)), (1, 1))
+        self.assertEqual(targets[1]["label"], "MANUAL")         # the failer is relabelled
+
     def test_pipeline_format_keeps_npm_and_drops_other_ecosystems(self):
         data = {"findings": [
             {"cve": "CVE-2019-10744", "package": "lodash", "ecosystem": "npm",

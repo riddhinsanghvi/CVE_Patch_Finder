@@ -108,8 +108,18 @@ npm test
                     default is critical,high. npm audit reports always use
                     critical only
 --patch-all         apply everything including packages flagged for review
+--incremental       apply upgrades one at a time, keep the ones whose tests
+                    pass and revert the ones that fail
 --dry-run           show what would change without touching any files
 ```
+
+By default the patcher is all-or-nothing: it applies every upgrade, runs the
+tests once, and rolls back everything if they fail. On a project whose
+dependencies are far behind, one breaking major-version bump then sinks the
+safe upgrades too. `--incremental` applies each upgrade on its own and keeps
+only the ones that still pass the tests, so the safe fixes land and the
+breaking ones are reverted and listed as manual. It runs the test suite once
+per package, so it is slower.
 
 ## One flow with the advisory pipeline
 

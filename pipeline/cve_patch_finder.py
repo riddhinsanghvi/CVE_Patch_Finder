@@ -858,6 +858,41 @@ def run_tests(app_dir):
         return False
 
 
+# Applies each upgrade on its own, keeping the ones whose tests pass and
+# reverting the ones that fail. Each trial is applied on top of the upgrades
+# kept so far, so the final package.json is a set that passes the tests
+# together. This lands the safe upgrades even when one major-version bump would
+# break the app, instead of the all-or-nothing rollback that discards them all.
+# Targets that fail are relabelled MANUAL in place.
+# Input:  path to package.json, app directory, list of assessment dicts to try
+# Output: (kept, reverted) lists of human-readable strings; package.json is left
+#         holding the kept set
+def apply_incrementally(pkg_json, app_dir, targets):
+    with open(pkg_json, encoding="utf-8") as f:
+        good = json.load(f)                       # the last state that passed tests
+    kept, reverted = [], []
+    for a in targets:
+        with open(pkg_json, "w", encoding="utf-8") as f:   # reset to last good state
+            json.dump(good, f, indent=2)
+            f.write("\n")
+        dep_note = " (transitive -> overrides)" if a["is_transitive"] else ""
+        print(f"  Trying {a['package']} {a['installed']} -> {a['latest_safe']}{dep_note}...")
+        apply_patch(pkg_json, a["package"], a["latest_safe"], a["is_transitive"])
+        if run_tests(app_dir):
+            print(f"    kept {a['package']}")
+            with open(pkg_json, encoding="utf-8") as f:
+                good = json.load(f)               # this upgrade stays in the good set
+            kept.append(f"{a['package']}: {a['installed']} -> {a['latest_safe']}")
+        else:
+            print(f"    reverted {a['package']} - tests failed")
+            reverted.append(f"{a['package']}: {a['installed']} -> {a['latest_safe']} (tests failed)")
+            a["label"] = "MANUAL"
+    with open(pkg_json, "w", encoding="utf-8") as f:        # leave the kept set in place
+        json.dump(good, f, indent=2)
+        f.write("\n")
+    return kept, reverted
+
+
 # Groups multiple vulnerability entries for the same package into one record.
 # When a package has several CVEs, keeps them all in all_cves[] and uses
 # the highest fix version across all of them as the upgrade target.
@@ -972,6 +1007,8 @@ def main():
                         help="Show what would be patched without changing files")
     parser.add_argument("--patch-all", action="store_true",
                         help="Patch everything including major version bumps")
+    parser.add_argument("--incremental", action="store_true",
+                        help="Apply upgrades one at a time, keep the ones whose tests pass")
     parser.add_argument("--severity", default="critical,high",
                         help="Severity levels to include, comma-separated (default: critical,high)")
     args = parser.parse_args()
@@ -1165,7 +1202,34 @@ def main():
     print("")
 
     rolled_back = False
-    if not args.dry_run and os.path.exists(pkg_json):
+    patch_targets = [a for a in assessments
+                     if a["label"] == "AUTO_PATCH" and a["patch_available"]]
+
+    if args.dry_run or not os.path.exists(pkg_json):
+        for a in patch_targets:
+            dep_note = " (transitive -> overrides)" if a["is_transitive"] else ""
+            print(f"  Would patch {a['package']}{dep_note}: {a['installed']} -> {a['latest_safe']}")
+    elif args.incremental:
+        # Apply each upgrade on its own; keep the ones whose tests pass, revert
+        # the rest. This lands the safe upgrades even when a major-version bump
+        # elsewhere would break the app.
+        bak = pkg_json + ".bak_run1"
+        shutil.copy(pkg_json, bak)
+        lock = os.path.join(args.app_dir, "package-lock.json")
+        if os.path.exists(lock):
+            shutil.copy(lock, lock + ".bak_run1")
+        print(f"  Backup: {bak}")
+        print("  Mode: incremental - testing each upgrade on its own")
+        print(f"  This runs the test suite once per package ({len(patch_targets)} times), so it is slow\n")
+
+        auto_list, reverted_list = apply_incrementally(pkg_json, args.app_dir, patch_targets)
+
+        print("\n  Syncing installed packages to the kept set...")
+        subprocess.run([shutil.which("npm") or "npm", "install"],
+                       cwd=str(Path(args.app_dir).resolve()),
+                       capture_output=True, text=True, timeout=600)
+        manual_list = manual_list + reverted_list
+    else:
         bak = pkg_json + ".bak_run1"
         shutil.copy(pkg_json, bak)
         lock     = os.path.join(args.app_dir, "package-lock.json")
@@ -1175,12 +1239,11 @@ def main():
         print(f"  Backup: {bak}\n")
 
         patched_count = 0
-        for a in assessments:
-            if a["label"] == "AUTO_PATCH" and a["patch_available"]:
-                dep_note = " (transitive -> overrides)" if a["is_transitive"] else ""
-                print(f"  Patching {a['package']}{dep_note}...")
-                apply_patch(pkg_json, a["package"], a["latest_safe"], a["is_transitive"])
-                patched_count += 1
+        for a in patch_targets:
+            dep_note = " (transitive -> overrides)" if a["is_transitive"] else ""
+            print(f"  Patching {a['package']}{dep_note}...")
+            apply_patch(pkg_json, a["package"], a["latest_safe"], a["is_transitive"])
+            patched_count += 1
 
         if patched_count > 0:
             print(f"\n  {patched_count} package(s) updated")
