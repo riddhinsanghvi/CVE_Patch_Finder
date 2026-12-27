@@ -741,6 +741,23 @@ class Patcher(unittest.TestCase):
         with mock.patch.object(self.mod.subprocess, "run", side_effect=FileNotFoundError("npm")):
             self.assertFalse(self.mod.run_tests("."))
 
+    def test_is_prerelease(self):
+        self.assertTrue(self.mod.is_prerelease("5.0.0-beta.3"))
+        self.assertTrue(self.mod.is_prerelease("8.0.0-rc.6"))
+        self.assertFalse(self.mod.is_prerelease("4.18.1"))
+
+    def test_prereleases_are_skipped_by_default(self):
+        self.mod.check_version_safe = lambda *a, **k: []   # treat every version as clean
+        version, _, _ = self.mod.smart_version_picker(
+            "x", "1.0.0", ["1.0.0", "2.0.0", "3.0.0-beta.1"], "2.0.0")
+        self.assertEqual(version, "2.0.0")                 # the beta is not chosen
+
+    def test_prereleases_allowed_when_already_on_one(self):
+        self.mod.check_version_safe = lambda *a, **k: []
+        version, _, _ = self.mod.smart_version_picker(
+            "x", "1.0.0", ["1.0.0", "2.0.0", "3.0.0-beta.1"], "2.0.0", allow_prerelease=True)
+        self.assertEqual(version, "3.0.0-beta.1")          # beta chosen only when allowed
+
     def test_pipeline_format_keeps_npm_and_drops_other_ecosystems(self):
         data = {"findings": [
             {"cve": "CVE-2019-10744", "package": "lodash", "ecosystem": "npm",

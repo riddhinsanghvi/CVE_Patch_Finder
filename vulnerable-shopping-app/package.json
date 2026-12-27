@@ -16,8 +16,7 @@
     "minimist": "1.2.0",
     "ejs": "3.1.6",
     "body-parser": "1.18.0",
-    "jsonwebtoken": "8.3.0",
-    "bcrypt": "5.0.0"
+    "jsonwebtoken": "8.3.0"
   },
   "devDependencies": {
     "jest": "^29.0.0",

@@ -104,6 +104,14 @@ def is_valid_ver(v):
     return bool(v and v != "?" and re.search(r"\d+\.\d+", v))
 
 
+# A pre-release version carries a tag after a hyphen, such as 5.0.0-beta.3 or
+# 8.0.0-rc.6. These are not safe automatic upgrade targets for a production app.
+# Input:  version string
+# Output: True if the version is a pre-release (alpha, beta, rc, and the like)
+def is_prerelease(v):
+    return bool(v) and "-" in str(v).split("+", 1)[0]
+
+
 # Maps a CVSS base score to a confidence percentage using NVD's severity bands.
 # Critical (>=9.0) -> 90%, High (>=7.0) -> 70%, Medium (>=4.0) -> 50%, Low -> 30%.
 # Falls back to 60% if the CVSS score is unknown (CVE not yet processed by NVD).
@@ -693,10 +701,14 @@ def check_version_safe(package, version, pkg_registry_data=None):
 # Input:  package name, fix_hint, all published versions, npm latest, registry data
 # Output: (chosen_version, is_latest, verified) tuple. verified is False when the
 #         version was not confirmed clean, so it must not be auto-patched.
-def smart_version_picker(package, fix_hint, all_versions, latest, pkg_registry_data=None):
-    # filter to versions >= fix_hint and sort newest first
+def smart_version_picker(package, fix_hint, all_versions, latest, pkg_registry_data=None, allow_prerelease=False):
+    # filter to versions >= fix_hint and sort newest first; skip pre-releases
+    # (beta/rc/alpha) unless the project is already on one, since a pre-release
+    # is not a safe automatic upgrade target
     candidates = sorted(
-        [v for v in all_versions if is_valid_ver(v) and ver_key(v) >= ver_key(fix_hint)],
+        [v for v in all_versions
+         if is_valid_ver(v) and ver_key(v) >= ver_key(fix_hint)
+         and (allow_prerelease or not is_prerelease(v))],
         key=ver_key, reverse=True
     )
 
@@ -764,7 +776,8 @@ def get_latest_safe_version(package, fix_hint, installed):
 
     if fix_hint and is_valid_ver(fix_hint):
         chosen, is_latest, result["verified"] = smart_version_picker(
-            package, fix_hint, all_versions, result["latest"], data
+            package, fix_hint, all_versions, result["latest"], data,
+            allow_prerelease=is_prerelease(installed),
         )
         result["latest_safe"] = chosen
         result["is_latest"]   = is_latest
@@ -1105,6 +1118,12 @@ def main():
         if args.patch_all and label != "AUTO_PATCH":
             label = "AUTO_PATCH"
             print(f"    Note: --patch-all override applied")
+
+        # A pre-release (beta/rc/alpha) is never an automatic target for a project
+        # on a stable version, even under --patch-all. Hand it to a human instead.
+        if patch_available and is_prerelease(target) and not is_prerelease(installed):
+            label = "MANUAL"
+            print(f"    Note: {target} is a pre-release, not an automatic target -> MANUAL")
 
         print(f"    Decision: CVSS {nvd['cvss_score']} -> {conf}% confidence -> {label}")
 
