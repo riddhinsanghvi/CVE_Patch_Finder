@@ -102,7 +102,7 @@ npm test
 
 ```
 --report PATH       path to the scan report JSON
---format            snyk or npm (auto-detected from filename)
+--format            snyk, npm or pipeline (auto-detected from filename)
 --app-dir PATH      folder containing package.json
 --severity          severity levels to include, e.g. critical,high,medium
                     default is critical,high. npm audit reports always use
@@ -110,6 +110,26 @@ npm test
 --patch-all         apply everything including packages flagged for review
 --dry-run           show what would change without touching any files
 ```
+
+## One flow with the advisory pipeline
+
+The advisory pipeline and this patcher are separate tools, but they connect. The
+pipeline finds and triages; the patcher applies the upgrades. To run both as one
+flow, export the pipeline's confirmed-affected findings and feed them in:
+
+```cmd
+python -m advisory_pipeline run
+python -m advisory_pipeline export-fixes
+python pipeline\cve_patch_finder.py --format pipeline --report state\fixes.json --app-dir vulnerable-shopping-app --patch-all
+```
+
+`export-fixes` writes `state/fixes.json`: one entry per finding the pipeline
+marked **affected**, each with the first safe version where the advisory gives
+one. Findings marked *proposed safe*, *needs review* or *false alarm* are left
+out, so the patcher only acts on vulnerabilities the pipeline actually
+confirmed. Only npm findings are used, since the patcher edits a Node
+`package.json`. When a finding has no named fix version, the patcher falls back
+to the npm latest, the same as for the other formats.
 
 ## Why Snyk over npm audit
 

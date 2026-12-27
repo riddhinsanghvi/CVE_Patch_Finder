@@ -327,6 +327,43 @@ def parse_snyk_report(path, pkg_json_path="", severities=None):
     return vulns
 
 
+# Parses a fix list exported by the advisory pipeline (advisory_pipeline export-fixes).
+# Each entry is one AFFECTED finding the pipeline already confirmed, with the first
+# safe version in "fixed" where the advisory gives one. This makes find-and-fix a
+# single flow: the pipeline finds and triages, this patcher applies the upgrades.
+# Only npm findings are taken, since the patcher edits a Node package.json.
+# Severity is carried through but not filtered on: the pipeline already decided the
+# finding is affected, so the whole affected set is handed to the patcher.
+# Input:  path to fixes JSON, optional path to package.json for version lookup
+# Output: list of vuln dicts with keys: cve_id, package, installed, fix_hint, severity, title, description
+def parse_pipeline_report(path, pkg_json_path="", severities=None):
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    rows = data.get("findings", []) if isinstance(data, dict) else data
+
+    vulns = []
+    for r in rows:
+        eco = (r.get("ecosystem") or "").lower()
+        if eco and eco != "npm":
+            continue                          # the patcher only edits a Node package.json
+        pkg       = r.get("package", "?")
+        installed = r.get("installed", "")
+        if not installed and pkg_json_path:
+            installed = get_installed_version(pkg_json_path, pkg)
+        installed = installed or "?"
+        vulns.append({
+            "cve_id":      r.get("cve", "N/A") or "N/A",
+            "package":     pkg,
+            "installed":   installed,
+            "fix_hint":    r.get("fixed", "") or "",
+            "severity":    (r.get("severity", "") or "unknown").upper(),
+            "title":       r.get("title", pkg),
+            "description": "",
+            "cwe":         [],
+        })
+    return vulns
+
+
 # Prints a simple table of all CVEs found in the report to the terminal.
 # Deduplicates entries so the same CVE/package pair only appears once.
 # Input:  list of vuln dicts from any of the parse_ functions
@@ -874,7 +911,7 @@ def save_report(run_num, timestamp, report_file, assessments, applied, branched,
             f"| Installed | `{a['installed']}` |",
             f"| Target version | `{a['latest_safe']}` |",
             f"| npm latest | `{a['npm_latest']}` |",
-            f"| Is npm latest | {'Yes' if a.get('is_latest') else 'No - newer version has known issues'} |",
+            f"| Is npm latest | {'Yes' if a.get('is_latest') else ('No - newer version has known issues' if a.get('verified') else 'No - newer versions could not be verified')} |",
             f"| Confirmed clean | {'Yes' if a['verified'] else 'No - could not be confirmed'} |",
             f"| Confidence | {a['confidence']}% |",
             f"| Patch available | {'Yes' if a['patch_available'] else 'No'} |",
@@ -914,8 +951,8 @@ def main():
     parser = argparse.ArgumentParser(description="CVE Patch Finder - automated CVE remediation for Node.js projects")
     parser.add_argument("--report", default=str(REPORTS_DIR / "Snyk_report.json"),
                         help="Path to Snyk or npm audit JSON report")
-    parser.add_argument("--format", choices=["npm", "snyk"], default="snyk",
-                        help="Report format: npm or snyk (auto-detected from filename)")
+    parser.add_argument("--format", choices=["npm", "snyk", "pipeline"], default="snyk",
+                        help="Report format: npm, snyk, or pipeline (auto-detected from filename)")
     parser.add_argument("--app-dir", default="./vulnerable-shopping-app",
                         help="App directory containing package.json")
     parser.add_argument("--dry-run", action="store_true",
@@ -927,12 +964,14 @@ def main():
     args = parser.parse_args()
 
     report_lower = args.report.lower()
-    if "npm_audit" in report_lower or "npm-audit" in report_lower:
+    if args.format == "pipeline" or "fixes" in report_lower:
+        args.format = "pipeline"
+    elif "npm_audit" in report_lower or "npm-audit" in report_lower:
         args.format = "npm"
     elif "snyk" in report_lower:
         args.format = "snyk"
-    elif args.format not in ("npm", "snyk"):
-        print("ERROR: unsupported format. Use --format npm or --format snyk")
+    elif args.format not in ("npm", "snyk", "pipeline"):
+        print("ERROR: unsupported format. Use --format npm, --format snyk or --format pipeline")
         sys.exit(1)
 
     args.report  = str(Path(args.report).resolve())
@@ -962,6 +1001,8 @@ def main():
     print("[1/5] Parsing report...")
     if args.format == "npm":
         vulns = parse_npm_audit(args.report, pkg_json)
+    elif args.format == "pipeline":
+        vulns = parse_pipeline_report(args.report, pkg_json)
     else:
         vulns = parse_snyk_report(args.report, pkg_json, severities)
 
@@ -1025,7 +1066,12 @@ def main():
 
         npm = get_latest_safe_version(pkg, fix_hint, installed)
         if npm["registry_found"]:
-            is_latest_label = "yes" if npm["is_latest"] else "no - newer version has known issues"
+            if npm["is_latest"]:
+                is_latest_label = "yes"
+            elif npm["verified"]:
+                is_latest_label = "no - newer version has known issues"
+            else:
+                is_latest_label = "no - could not verify newer versions"
             print(f"    npm:  latest={npm['latest']}  chosen={npm['latest_safe']}  is_latest={is_latest_label}")
         else:
             print(f"    npm:  registry unavailable, using hint {fix_hint}")

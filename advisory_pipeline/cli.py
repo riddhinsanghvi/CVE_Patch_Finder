@@ -43,6 +43,8 @@ def main(argv=None):
     doc.add_argument("--format", choices=list(FORMATS), default="pdf")
     doc.add_argument("--prepared-by", default="", help="name to show on the report")
     doc.add_argument("--out", help="folder to save in, normally the reports folder in the state folder")
+    fix = sub.add_parser("export-fixes", help="write AFFECTED findings as a fix list the patcher can apply")
+    fix.add_argument("--out", help="file to write, default is fixes.json in the state folder")
     sub.add_parser("metrics", help="real numbers from this database")
     args = p.parse_args(argv)
 
@@ -83,6 +85,14 @@ def main(argv=None):
         folder.mkdir(parents=True, exist_ok=True)
         (folder / name).write_bytes(raw)
         print(f"Saved: {folder / name}")
+        return 0
+
+    if args.command == "export-fixes":
+        from .fixes import export
+        out = Path(args.out) if args.out else state / "fixes.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        written = export(store, out)
+        print(f"Wrote {len(written)} affected finding(s) to {out}")
         return 0
 
     if args.command == "serve":
